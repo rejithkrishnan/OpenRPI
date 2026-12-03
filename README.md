@@ -1,93 +1,104 @@
 <p align="center">
-  <img src="sce_sys/icon0.png" width="128" alt="Remote PKG Installer NextGen app icon">
+  <img src="sce_sys/icon0.png" width="128" alt="OpenRPI app icon">
 </p>
 
-# Remote PKG Installer NextGen
+# OpenRPI
 
-[![Build](https://github.com/AldySan/ps4_remote_pkg_installer_nextgen/actions/workflows/build.yml/badge.svg)](https://github.com/AldySan/ps4_remote_pkg_installer_nextgen/actions/workflows/build.yml)
-[![Release](https://img.shields.io/github/v/release/AldySan/ps4_remote_pkg_installer_nextgen?label=release)](https://github.com/AldySan/ps4_remote_pkg_installer_nextgen/releases)
-[![Platform](https://img.shields.io/badge/platform-PS4-003791)](https://github.com/AldySan/ps4_remote_pkg_installer_nextgen)
-[![License](https://img.shields.io/github/license/AldySan/ps4_remote_pkg_installer_nextgen)](LICENSE)
+[![Build](https://github.com/rejithkrishnan/OpenRPI/actions/workflows/build.yml/badge.svg)](https://github.com/rejithkrishnan/OpenRPI/actions/workflows/build.yml)
+[![Release](https://img.shields.io/github/v/release/rejithkrishnan/OpenRPI?label=release)](https://github.com/rejithkrishnan/OpenRPI/releases)
+[![Platform](https://img.shields.io/badge/platform-PS4-003791)](https://github.com/rejithkrishnan/OpenRPI)
+[![License](https://img.shields.io/github/license/rejithkrishnan/OpenRPI)](LICENSE)
 
-Remote PKG Installer NextGen installs PKG files on a jailbroken PS4 over
-your home network. Send an install from a PC, a phone, or any script, and
-watch it happen live on your TV. No USB drives, no copying files back and
-forth.
+**OpenRPI** installs PKG files on a jailbroken PS4 over your home network.
+Send an install from a PC, a phone, or any script, and monitor or control
+every transfer on a couch-friendly 1080p TV dashboard. No USB drives, no
+copying files back and forth.
 
-It is a modern rewrite of flatz's
-[ps4_remote_pkg_installer](https://github.com/flatz/ps4_remote_pkg_installer),
-built with the [OpenOrbis PS4 Toolchain](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain),
-and it keeps the original API intact, so tools that worked with the old
-app keep working here.
+OpenRPI builds on [AldySan's Remote PKG Installer NextGen](https://github.com/AldySan/ps4_remote_pkg_installer_nextgen)
+and flatz's original [ps4_remote_pkg_installer](https://github.com/flatz/ps4_remote_pkg_installer),
+compiled with the [OpenOrbis PS4 Toolchain](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain),
+keeping the legacy API intact while delivering a redesigned PS4 UI and
+stability/performance improvements.
 
 ## Highlights
 
-- Live dashboard on your TV: every transfer with speed, progress, and ETA,
-  plus free storage space and the console's IP address
-- Full pkg info on every card: icon, title, version, content id, type, and
-  size
-- Per-item controls from the controller: pause, resume, stop, or
-  re-transfer any item
-- Works with or without a network: the app never crashes or exits when
-  there is no link, and the server starts on its own once one appears
-- Faster transfers: split pkg pieces are fetched through up to 4 parallel
-  connections when the source server allows it
-- Legacy API kept 1:1: existing frontends, tools, and scripts work without
-  changes
-- New v2 API: a cleaner REST interface with job management, progress, and
-  logs
+- **3-tab PS4 dashboard (`L1` / `R1`)**:
+  - **TRANSFERS**: Roomy transfer cards (`112x112` icons, status pills, solid
+    progress bars, speed, ETA), contextual PS4 button hints, action toasts,
+    and an onboarding screen showing the console's live IP address.
+  - **ACTIVITY LOG**: Full-height scrollable log viewer (`D-Pad Up/Down`)
+    with color-coded `ERROR`, `WARN`, and `INFO` entries.
+  - **INFO & GUIDE**: Live network/port/storage status, queue breakdown,
+    ready-to-use API URLs with the console's IP, and a controller guide.
+- **Full PKG details (`Triangle`)**: Expand any transfer card to inspect its
+  version, Title ID, Content ID, type, transferred bytes, speed, ETA, source
+  URL, and human-readable error hints.
+- **Per-item controller controls**: Pause, resume, stop, or re-transfer any job
+  with immediate on-screen feedback.
+- **Fast & stable internals**:
+  - Accurate PS4 `/data` free & total storage reporting via `statfs` (fixing an
+    OpenOrbis `libc` `statvfs` uninitialized-struct bug).
+  - HTTP keep-alive session reuse and zero-copy reads during PKG preparation,
+    eliminating redundant TCP/TLS handshakes and probes.
+  - Non-blocking task polling (BGFT IPC runs outside the task registry lock),
+    cached IP lookups, generation-gated UI snapshots, and batched HTTP JSON
+    responses.
+- **Works with or without a network**: Never crashes or exits when offline;
+  the HTTP server starts automatically once a network link is available.
+- **Legacy + v2 APIs**: 100% compatible with existing RPI tools/scripts plus a
+  RESTful v2 API for jobs, storage, and logs.
 
 ## Requirements
 
-- A PS4 with HEN active (or any kernel payload that provides fPKG support
-  and a `/data` mount), same as the original application
-- A device on the same network to send the install from: a PC, a phone,
-  anything that can make an HTTP request
+- A PS4 with HEN / GoldHEN active (or any kernel payload that provides fPKG
+  support and a `/data` mount)
+- A device on the same network to send installs from (PC, phone, or script)
 
 ## Installation
 
 ### Option 1: download a release
 
-Go to the [releases page](https://github.com/AldySan/ps4_remote_pkg_installer_nextgen/releases)
-and grab the latest `RemotePkgInstallerNextGen-x.y.z.pkg`. Every release
-ships with a ready-to-install package built by CI.
+Go to the [releases page](https://github.com/rejithkrishnan/OpenRPI/releases)
+and grab the latest `OpenRPI-x.y.z.pkg`. Every release ships with a
+ready-to-install package built by CI.
 
 ### Option 2: build from source
 
 You will need the
 [OpenOrbis PS4 Toolchain](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain)
-(set the `OO_PS4_TOOLCHAIN` environment variable), plus `clang`, `lld`,
-and `python3`:
+(set the `OO_PS4_TOOLCHAIN` environment variable), `clang`, `lld`, `python3`,
+and `bucanero/SDL-PS4` (`libSDL2.a`):
 
 ```sh
 export OO_PS4_TOOLCHAIN=/path/to/OpenOrbis/PS4Toolchain
 make
 ```
 
-The final package is `IV0000-RPIN00001_00-RPINEXTGEN000000.pkg`.
+The final package is `IV0000-ORPI00001_00-OPENRPI000000000.pkg` (`Title ID: ORPI00001`).
 
-Either way, install the resulting pkg on your PS4 with HEN active, using
-your usual package installer, and launch it from the home screen.
+Install the resulting `.pkg` on your PS4 using GoldHEN Package Installer (or
+push it over the network via an existing RPI instance), and launch **OpenRPI**
+from the home screen.
 
 ## Usage
 
-1. Launch the app. The dashboard shows the console's IP address, free
-   storage, and your transfers.
-2. From any device on the same network, send an install. The pkg needs to
-   be reachable over HTTP, for example from a simple web server on your PC.
-3. Watch the progress on screen, or control transfers with the controller:
+1. Launch **OpenRPI**. The dashboard shows the console's IP address, port,
+   free storage, and transfer queue.
+2. From any device on the same network, send a PKG URL over HTTP.
+3. Monitor and control transfers with the DualShock 4 controller:
 
 | Button | Action |
 |---|---|
-| D-pad up/down | Select transfer |
-| X (cross) | Pause / resume the selected transfer |
-| O (circle) | Stop the selected transfer |
-| [ ] (square) | Re-transfer (re-run a completed, failed, or stopped transfer) |
-| ▲ (triangle) | Expand full pkg details (icon, version, title id, source URL) |
+| D-pad Up / Down (or L-Stick) | Select transfer (or scroll Activity Log) |
+| L1 / R1 (or D-pad Left / Right) | Switch tabs (Transfers, Activity Log, Info & Guide) |
+| X (Cross) | Pause / resume the selected transfer |
+| O (Circle) | Stop the selected transfer |
+| [ ] (Square) | Re-transfer a completed, failed, or stopped job |
+| ▲ (Triangle) | Expand / hide full PKG details |
 | OPTIONS | Exit |
 
-Transfers run through the system's BGFT download manager, so they keep
-going even after you close the app.
+Transfers run through the system's BGFT download manager, so they continue in
+the background even after you close OpenRPI.
 
 ### Quick start (from a PC)
 
@@ -95,7 +106,7 @@ going even after you close the app.
 # Check the server
 curl http://<PS4-IP>:12800/api/v2/system
 
-# Install a package (URL served by any web server on your network)
+# Install a package (URL served by any Range-capable HTTP server on your network)
 curl -v 'http://<PS4-IP>:12800/api/install' \
   --data '{"type":"direct","packages":["http://<PC-IP>:8080/UP0001-CUSA09311_00-GAME.pkg"]}'
 
@@ -108,8 +119,7 @@ curl 'http://<PS4-IP>:12800/api/v2/jobs/1/resume' -X POST
 curl 'http://<PS4-IP>:12800/api/v2/jobs/1/stop' -X POST
 ```
 
-The full API reference (legacy and v2) lives in
-[docs/API.md](docs/API.md).
+The full API reference (legacy and v2) lives in [docs/API.md](docs/API.md).
 
 ### Changing the port
 
@@ -153,7 +163,7 @@ and each release pkg is attached to its GitHub release automatically.
 ## Technology
 
 - Plain C11 and one Makefile, no framework
-- SDL2 (OpenOrbis port) for the dashboard
+- SDL2 (OpenOrbis Piglet GPU port) for the dashboard
 - [cJSON](https://github.com/DaveGamble/cJSON) and
   [dbglogger](https://github.com/bucanero/dbglogger) as vendored libraries
 - Python with Pillow for the font and asset generators
@@ -161,31 +171,14 @@ and each release pkg is attached to its GitHub release automatically.
 
 ## Contributing
 
-Issues and pull requests are welcome. If you want to help with code,
-docs, or testing, [CONTRIBUTING.md](CONTRIBUTING.md) explains the setup
-and the workflow, and it is written with first-time contributors in mind.
-By participating, you agree to uphold our [Code of Conduct](CODE_OF_CONDUCT.md).
-
-## Support development
-
-Remote PKG Installer NextGen is a free, open-source hobby project. If it
-made your life easier, here are a few ways to support it:
-
-- Give the repository a ⭐ Star on
-  [GitHub](https://github.com/AldySan/ps4_remote_pkg_installer_nextgen).
-  It helps other PS4 owners find the project.
-- Share it with friends or communities that still install pkgs the slow
-  way.
-- Support development on Ko-fi:
-  [ko-fi.com/aldysan](https://ko-fi.com/aldysan).
-
-Every star, share, and coffee is appreciated, but nothing is expected.
-The app is free and open source under GPL-3.0, and it stays that way.
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Credits
 
+- AldySan: [ps4_remote_pkg_installer_nextgen](https://github.com/AldySan/ps4_remote_pkg_installer_nextgen)
 - flatz: the original [Remote Package Installer](https://github.com/flatz/ps4_remote_pkg_installer)
-- OpenOrbis Team: the OpenOrbis PS4 Toolchain and the SDL2 port
+- OpenOrbis Team: the OpenOrbis PS4 Toolchain and SDL2 port
 - DaveGamble: [cJSON](https://github.com/DaveGamble/cJSON) (MIT)
 - bucanero: [dbglogger](https://github.com/bucanero/dbglogger) (MIT)
 

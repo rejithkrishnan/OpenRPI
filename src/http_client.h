@@ -61,6 +61,16 @@ bool http_client_get_session(http_session_t** psess, const char* url,
                              uint8_t* buf, size_t bufsz, http_result_t* result);
 
 /*
+ * Like http_client_get_session, and also extracts total resource size
+ * from the Content-Range header into *resource_size when available.
+ */
+bool http_client_get_session_sized(http_session_t** psess, const char* url,
+                                   uint64_t offset, uint64_t length,
+                                   uint8_t* buf, size_t bufsz,
+                                   http_result_t* result,
+                                   uint64_t* resource_size);
+
+/*
  * Probes a URL: fetches just the first byte to learn the total size and
  * whether the server supports Range requests (result->partial == true).
  */

@@ -89,11 +89,17 @@ double diag_uptime(void)
 
 void diag_hud(char* out, size_t outsz)
 {
+    double t;
+    char step[40];
+
     if (!out || outsz == 0) {
         return;
     }
-    snprintf(out, outsz, "v%s  t=%3.0fs  %s", APP_VERSION, diag_uptime(),
-             diag_step());
+    pthread_mutex_lock(&s_lock);
+    t = uptime_locked();
+    snprintf(step, sizeof(step), "%s", s_step);
+    pthread_mutex_unlock(&s_lock);
+    snprintf(out, outsz, "v%s  t=%3.0fs  %s", APP_VERSION, t, step);
 }
 
 int diag_crash_fd(void)

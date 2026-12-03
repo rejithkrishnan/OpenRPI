@@ -28,11 +28,17 @@ struct taskman_slot {
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t s_thread;
 static bool s_running = false;
+static uint64_t s_generation = 1;
 static int s_next_id = 1;
 static struct taskman_slot s_slots[TASKMAN_MAX_TASKS];
 
 static taskman_event_t s_event_cb = NULL;
 static void* s_event_arg = NULL;
+
+static void bump_generation(void)
+{
+    __atomic_fetch_add(&s_generation, 1, __ATOMIC_RELEASE);
+}
 
 static uint64_t now_ms(void)
 {
@@ -57,6 +63,7 @@ static bool is_terminal_state(task_state_t state)
 static void slot_refresh_derived(struct taskman_slot* slot)
 {
     task_info_t* t = &slot->info;
+    uint64_t now = now_ms();
 
     if (t->length_total > 0) {
         uint64_t pct = t->transferred_total * 100u / t->length_total;
@@ -66,7 +73,7 @@ static void slot_refresh_derived(struct taskman_slot* slot)
     }
 
     if (slot->last_poll_tick_ms > 0 && t->transferred_total >= slot->last_poll_transferred) {
-        uint64_t dt = now_ms() - slot->last_poll_tick_ms;
+        uint64_t dt = now - slot->last_poll_tick_ms;
         if (dt > 200) {
             double inst = (double)(t->transferred_total - slot->last_poll_transferred) *
                           1000.0 / (double)dt;
@@ -75,7 +82,7 @@ static void slot_refresh_derived(struct taskman_slot* slot)
         }
     }
     slot->last_poll_transferred = t->transferred_total;
-    slot->last_poll_tick_ms = now_ms();
+    slot->last_poll_tick_ms = now;
 }
 
 static void notify_terminal(const task_info_t* t)
@@ -100,23 +107,24 @@ static void task_cleanup_files(const task_info_t* t)
     }
 }
 
-static void poll_task(struct taskman_slot* slot)
+struct poll_item {
+    int slot_idx;
+    int id;
+    int bgft_task_id;
+    bool ok;
+    SceBgftTaskProgress progress;
+};
+
+static bool apply_poll_result(struct taskman_slot* slot, bool ok,
+                              const SceBgftTaskProgress* progress)
 {
     task_info_t* t = &slot->info;
-    SceBgftTaskProgress progress;
-    int error = 0;
+    bool changed = false;
 
-    if (t->bgft_task_id < 0) {
-        return;
-    }
-
-    if (!bgft_get_progress(t->bgft_task_id, &progress, &error)) {
+    if (!ok) {
         if (slot->last_progress_ok &&
             (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_REGISTERED ||
              t->state == TASK_STATE_PAUSED)) {
-            /* Task finished and was unregistered by BGFT (this also covers
-             * tasks removed from the queue while paused or still queued:
-             * otherwise their slots would never reach a terminal state). */
             if (t->length_total > 0 && t->transferred_total >= t->length_total) {
                 t->state = TASK_STATE_COMPLETED;
                 task_cleanup_files(t);
@@ -127,74 +135,115 @@ static void poll_task(struct taskman_slot* slot)
             LOG_INFO("task #%d (bgft %d) left the queue: state=%d",
                      t->id, t->bgft_task_id, (int)t->state);
             notify_terminal(t);
+            changed = true;
         }
         slot->last_progress_ok = false;
-        return;
+        return changed;
     }
     slot->last_progress_ok = true;
 
-    t->bits = progress.bits;
-    t->error_result = progress.errorResult;
-    t->length = (uint64_t)progress.length;
-    t->transferred = (uint64_t)progress.transferred;
-    t->length_total = (uint64_t)progress.lengthTotal;
-    t->transferred_total = (uint64_t)progress.transferredTotal;
-    t->num_index = progress.numIndex;
-    t->num_total = progress.numTotal;
-    t->rest_sec = progress.restSec;
-    t->rest_sec_total = progress.restSecTotal;
-    t->preparing_percent = progress.preparingPercent;
-    t->local_copy_percent = progress.localCopyPercent;
+    if (t->transferred_total != (uint64_t)progress->transferredTotal ||
+        t->length_total != (uint64_t)progress->lengthTotal ||
+        t->rest_sec_total != progress->restSecTotal ||
+        t->error_result != progress->errorResult ||
+        t->preparing_percent != progress->preparingPercent ||
+        t->state == TASK_STATE_REGISTERED) {
+        changed = true;
+    }
 
-    if (progress.errorResult != 0) {
+    t->bits = progress->bits;
+    t->error_result = progress->errorResult;
+    t->length = (uint64_t)progress->length;
+    t->transferred = (uint64_t)progress->transferred;
+    t->length_total = (uint64_t)progress->lengthTotal;
+    t->transferred_total = (uint64_t)progress->transferredTotal;
+    t->num_index = progress->numIndex;
+    t->num_total = progress->numTotal;
+    t->rest_sec = progress->restSec;
+    t->rest_sec_total = progress->restSecTotal;
+    t->preparing_percent = progress->preparingPercent;
+    t->local_copy_percent = progress->localCopyPercent;
+
+    if (progress->errorResult != 0) {
         if (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_PAUSED ||
             t->state == TASK_STATE_REGISTERED) {
             t->state = TASK_STATE_FAILED;
-            t->error = progress.errorResult;
+            t->error = progress->errorResult;
             task_cleanup_files(t);
             LOG_ERROR("task #%d (bgft %d) failed: 0x%08X",
-                      t->id, t->bgft_task_id, progress.errorResult);
+                      t->id, t->bgft_task_id, progress->errorResult);
             notify_terminal(t);
+            changed = true;
         }
-        return;
+        return changed;
     }
 
-    /* A queued (REGISTERED) task becomes RUNNING once BGFT starts moving
-     * bytes. PAUSED is deliberately left alone: it only returns to RUNNING
-     * via an explicit resume (a paused task has transferred_total > 0, so
-     * promoting it here would undo every pause within one poll). */
     if (t->state == TASK_STATE_REGISTERED) {
         if (t->transferred_total > 0 || t->preparing_percent >= 100) {
             t->state = TASK_STATE_RUNNING;
+            changed = true;
         }
     }
 
     slot_refresh_derived(slot);
+    return changed;
 }
 
 static void* taskman_thread(void* arg)
 {
     (void)arg;
 
-    while (s_running) {
+    while (__atomic_load_n(&s_running, __ATOMIC_ACQUIRE)) {
+        struct poll_item items[TASKMAN_MAX_TASKS];
+        int count = 0;
         int i;
+        bool any_changed = false;
 
+        /* Snapshot active task IDs under lock, run BGFT IPC unlocked so
+         * the UI thread and HTTP API never stall on kernel/BGFT calls. */
         pthread_mutex_lock(&s_lock);
         for (i = 0; i < TASKMAN_MAX_TASKS; ++i) {
-            if (!s_slots[i].used) {
+            if (!s_slots[i].used || s_slots[i].info.bgft_task_id < 0) {
                 continue;
             }
             switch (s_slots[i].info.state) {
                 case TASK_STATE_REGISTERED:
                 case TASK_STATE_RUNNING:
                 case TASK_STATE_PAUSED:
-                    poll_task(&s_slots[i]);
+                    items[count].slot_idx = i;
+                    items[count].id = s_slots[i].info.id;
+                    items[count].bgft_task_id = s_slots[i].info.bgft_task_id;
+                    items[count].ok = false;
+                    ++count;
                     break;
                 default:
                     break;
             }
         }
         pthread_mutex_unlock(&s_lock);
+
+        for (i = 0; i < count; ++i) {
+            int err = 0;
+            items[i].ok = bgft_get_progress(items[i].bgft_task_id,
+                                            &items[i].progress, &err);
+        }
+
+        if (count > 0) {
+            pthread_mutex_lock(&s_lock);
+            for (i = 0; i < count; ++i) {
+                struct taskman_slot* slot = &s_slots[items[i].slot_idx];
+                if (slot->used && slot->info.id == items[i].id &&
+                    slot->info.bgft_task_id == items[i].bgft_task_id) {
+                    if (apply_poll_result(slot, items[i].ok, &items[i].progress)) {
+                        any_changed = true;
+                    }
+                }
+            }
+            if (any_changed) {
+                bump_generation();
+            }
+            pthread_mutex_unlock(&s_lock);
+        }
 
         usleep(TASKMAN_POLL_MS * 1000);
     }
@@ -205,17 +254,17 @@ bool taskman_start(void)
 {
     int ret;
 
-    if (s_running) {
+    if (__atomic_load_n(&s_running, __ATOMIC_ACQUIRE)) {
         return true;
     }
 
     memset(s_slots, 0, sizeof(s_slots));
-    s_running = true;
+    __atomic_store_n(&s_running, true, __ATOMIC_RELEASE);
 
     ret = pthread_create(&s_thread, NULL, taskman_thread, NULL);
     if (ret != 0) {
         LOG_ERROR("pthread_create(taskman) failed: %d", ret);
-        s_running = false;
+        __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
         return false;
     }
     return true;
@@ -223,10 +272,10 @@ bool taskman_start(void)
 
 void taskman_stop(void)
 {
-    if (!s_running) {
+    if (!__atomic_load_n(&s_running, __ATOMIC_ACQUIRE)) {
         return;
     }
-    s_running = false;
+    __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
     pthread_join(s_thread, NULL);
     /* NOTE: tmp manifests/icons of active tasks are intentionally kept:
      * BGFT keeps downloading after the app exits (same as the original). */
@@ -271,6 +320,7 @@ int taskman_create(const char* url, bool is_ref)
         slot->info.speed_bps = 0.0;
         slot->info.is_ref = is_ref;
         snprintf(slot->info.url, sizeof(slot->info.url), "%s", url);
+        bump_generation();
     }
     pthread_mutex_unlock(&s_lock);
 
@@ -359,6 +409,11 @@ int taskman_count(void)
     return count;
 }
 
+uint64_t taskman_generation(void)
+{
+    return __atomic_load_n(&s_generation, __ATOMIC_ACQUIRE);
+}
+
 void taskman_foreach(taskman_visit_t cb, void* arg)
 {
     int i;
@@ -393,6 +448,7 @@ bool taskman_set_state(int id, task_state_t state, int error)
     if (slot) {
         slot->info.state = state;
         slot->info.error = error;
+        bump_generation();
         ok = true;
     }
     pthread_mutex_unlock(&s_lock);
@@ -446,6 +502,7 @@ bool taskman_set_registered(int id, int bgft_task_id, const char* content_id,
             task_cleanup_files(&slot->info);
             notify_terminal(&slot->info);
         }
+        bump_generation();
     }
     pthread_mutex_unlock(&s_lock);
     return ok;
@@ -454,57 +511,96 @@ bool taskman_set_registered(int id, int bgft_task_id, const char* content_id,
 bool taskman_pause(int id, int* error)
 {
     struct taskman_slot* slot;
+    int bgft_id = -1;
     bool ok = false;
 
     pthread_mutex_lock(&s_lock);
     slot = find_slot(id);
-    if (slot && slot->info.bgft_task_id >= 0) {
-        if (bgft_pause_task(slot->info.bgft_task_id, error)) {
-            slot->info.state = TASK_STATE_PAUSED;
-            ok = true;
-        }
-    } else if (error) {
-        *error = 0x80010016;
+    if (slot) {
+        bgft_id = slot->info.bgft_task_id;
     }
     pthread_mutex_unlock(&s_lock);
+
+    if (bgft_id < 0) {
+        if (error) {
+            *error = 0x80010016;
+        }
+        return false;
+    }
+    if (bgft_pause_task(bgft_id, error)) {
+        pthread_mutex_lock(&s_lock);
+        slot = find_slot(id);
+        if (slot && slot->info.bgft_task_id == bgft_id) {
+            slot->info.state = TASK_STATE_PAUSED;
+            bump_generation();
+        }
+        pthread_mutex_unlock(&s_lock);
+        ok = true;
+    }
     return ok;
 }
 
 bool taskman_resume(int id, int* error)
 {
     struct taskman_slot* slot;
+    int bgft_id = -1;
     bool ok = false;
 
     pthread_mutex_lock(&s_lock);
     slot = find_slot(id);
-    if (slot && slot->info.bgft_task_id >= 0) {
-        if (bgft_resume_task(slot->info.bgft_task_id, error)) {
-            slot->info.state = TASK_STATE_RUNNING;
-            ok = true;
-        }
-    } else if (error) {
-        *error = 0x80010016;
+    if (slot) {
+        bgft_id = slot->info.bgft_task_id;
     }
     pthread_mutex_unlock(&s_lock);
+
+    if (bgft_id < 0) {
+        if (error) {
+            *error = 0x80010016;
+        }
+        return false;
+    }
+    if (bgft_resume_task(bgft_id, error)) {
+        pthread_mutex_lock(&s_lock);
+        slot = find_slot(id);
+        if (slot && slot->info.bgft_task_id == bgft_id) {
+            slot->info.state = TASK_STATE_RUNNING;
+            bump_generation();
+        }
+        pthread_mutex_unlock(&s_lock);
+        ok = true;
+    }
     return ok;
 }
 
 bool taskman_stop_task(int id, int* error)
 {
     struct taskman_slot* slot;
+    int bgft_id = -1;
     bool ok = false;
 
     pthread_mutex_lock(&s_lock);
     slot = find_slot(id);
-    if (slot && slot->info.bgft_task_id >= 0) {
-        if (bgft_stop_task(slot->info.bgft_task_id, error)) {
-            slot->info.state = TASK_STATE_STOPPED;
-            task_cleanup_files(&slot->info);
-            ok = true;
-        }
-    } else if (error) {
-        *error = 0x80010016;
+    if (slot) {
+        bgft_id = slot->info.bgft_task_id;
     }
     pthread_mutex_unlock(&s_lock);
+
+    if (bgft_id < 0) {
+        if (error) {
+            *error = 0x80010016;
+        }
+        return false;
+    }
+    if (bgft_stop_task(bgft_id, error)) {
+        pthread_mutex_lock(&s_lock);
+        slot = find_slot(id);
+        if (slot && slot->info.bgft_task_id == bgft_id) {
+            slot->info.state = TASK_STATE_STOPPED;
+            task_cleanup_files(&slot->info);
+            bump_generation();
+        }
+        pthread_mutex_unlock(&s_lock);
+        ok = true;
+    }
     return ok;
 }

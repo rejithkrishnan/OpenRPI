@@ -1,4 +1,4 @@
-# Contributing to Remote PKG Installer NextGen
+# Contributing to OpenRPI
 
 Thanks for wanting to help. Whether you found a typo, hit a bug, or want
 to build something new, this guide walks you through it. If you have never
@@ -10,7 +10,7 @@ start: the codebase is small, and the maintainers are happy to help.
 You do not have to write C to be useful here:
 
 - Report bugs and request features using the
-  [issue templates](https://github.com/AldySan/ps4_remote_pkg_installer_nextgen/issues/new/choose).
+  [issue templates](https://github.com/rejithkrishnan/OpenRPI/issues/new/choose).
 - Improve the docs. Small fixes count.
 - Test new releases on your console and report what works and what does
   not. Hardware reports are genuinely valuable, since not every
@@ -25,8 +25,8 @@ through before investing a lot of time. It saves everyone rework.
 Development happens on the `dev` branch. `main` only receives releases.
 
 ```sh
-git clone https://github.com/AldySan/ps4_remote_pkg_installer_nextgen.git
-cd ps4_remote_pkg_installer_nextgen
+git clone https://github.com/rejithkrishnan/OpenRPI.git
+cd OpenRPI
 git checkout dev
 ```
 
@@ -34,7 +34,7 @@ If you are contributing for the first time, fork the repository on
 GitHub first, then clone your fork and add the upstream remote:
 
 ```sh
-git remote add upstream https://github.com/AldySan/ps4_remote_pkg_installer_nextgen.git
+git remote add upstream https://github.com/rejithkrishnan/OpenRPI.git
 ```
 
 For building, you need the

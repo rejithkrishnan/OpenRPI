@@ -86,6 +86,6 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           VERSION="${TAG#v}"
-          cp IV0000-RPIN00001_00-RPINEXTGEN000000.pkg \
-             "RemotePkgInstallerNextGen-${VERSION}.pkg"
-          gh release upload "$TAG" "RemotePkgInstallerNextGen-${VERSION}.pkg" --clobber
+          cp IV0000-ORPI00001_00-OPENRPI000000000.pkg \
+             "OpenRPI-${VERSION}.pkg"
+          gh release upload "$TAG" "OpenRPI-${VERSION}.pkg" --clobber

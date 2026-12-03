@@ -224,7 +224,7 @@ static bool request_with(int tpl, int conn, const char* url, const char* range_v
 {
     int req = -1;
     uint64_t stored = 0;
-    uint8_t* chunk = NULL;
+    uint8_t discard[256];
     bool status = false;
     int ret;
 
@@ -232,11 +232,6 @@ static bool request_with(int tpl, int conn, const char* url, const char* range_v
         return false;
     }
     memset(result, 0, sizeof(*result));
-
-    chunk = (uint8_t*)malloc(HTTP_CHUNK_SIZE);
-    if (!chunk) {
-        return false;
-    }
 
     do {
         req = sceHttpCreateRequestWithURL2(conn, "GET", url, (uint64_t)0);
@@ -294,13 +289,13 @@ static bool request_with(int tpl, int conn, const char* url, const char* range_v
                 }
             }
 
-            /* Read the body in chunks; store up to bufsz bytes.
-             * Mirrors the original: stop once the requested amount is
-             * buffered (Range responses are exact; deleting the request
-             * closes anything the server still tries to send). */
-            for (;;) {
-                size_t want = HTTP_CHUNK_SIZE;
-                int n = sceHttpReadData(req, chunk, want);
+            /* Read directly into the caller's buffer (zero-copy) up to bufsz;
+             * when buf is NULL (probe), read at most one small chunk. */
+            while (!buf || stored < bufsz) {
+                uint8_t* dst = buf ? (buf + stored) : discard;
+                size_t room = buf ? (bufsz - (size_t)stored) : sizeof(discard);
+                size_t want = (room > HTTP_CHUNK_SIZE) ? HTTP_CHUNK_SIZE : room;
+                int n = sceHttpReadData(req, dst, want);
                 if (n < 0) {
                     LOG_ERROR("sceHttpReadData failed: 0x%08X", n);
                     break;
@@ -308,13 +303,9 @@ static bool request_with(int tpl, int conn, const char* url, const char* range_v
                 if (n == 0) {
                     break; /* EOF */
                 }
-                if (buf && stored < bufsz) {
-                    size_t room = bufsz - (size_t)stored;
-                    size_t cp = ((size_t)n < room) ? (size_t)n : room;
-                    memcpy(buf + stored, chunk, cp);
-                    stored += cp;
-                }
-                if (!buf || stored >= bufsz) {
+                if (buf) {
+                    stored += (size_t)n;
+                } else {
                     break;
                 }
             }
@@ -327,7 +318,6 @@ static bool request_with(int tpl, int conn, const char* url, const char* range_v
     if (req >= 0) {
         sceHttpDeleteRequest(req);
     }
-    free(chunk);
     return status;
 }
 
@@ -581,9 +571,11 @@ bool http_client_get(const char* url, uint64_t offset, uint64_t length,
     return do_request(url, NULL, buf, bufsz, result, NULL, 0);
 }
 
-bool http_client_get_session(http_session_t** psess, const char* url,
-                             uint64_t offset, uint64_t length,
-                             uint8_t* buf, size_t bufsz, http_result_t* result)
+static bool get_session_internal(http_session_t** psess, const char* url,
+                                 uint64_t offset, uint64_t length,
+                                 uint8_t* buf, size_t bufsz,
+                                 http_result_t* result,
+                                 char* resp_headers, size_t resp_headers_sz)
 {
     char range[64];
     const char* range_value = NULL;
@@ -603,7 +595,7 @@ bool http_client_get_session(http_session_t** psess, const char* url,
     }
     if (*psess) {
         if (request_with((*psess)->tpl, (*psess)->conn, url, range_value,
-                         buf, bufsz, result, NULL, 0)) {
+                         buf, bufsz, result, resp_headers, resp_headers_sz)) {
             return true;
         }
         /* Transport failure (likely a stale keep-alive connection):
@@ -611,11 +603,50 @@ bool http_client_get_session(http_session_t** psess, const char* url,
         http_session_close(*psess);
         *psess = http_session_open(url);
         if (*psess) {
+            if (resp_headers && resp_headers_sz > 0) {
+                resp_headers[0] = '\0';
+            }
             return request_with((*psess)->tpl, (*psess)->conn, url, range_value,
-                                buf, bufsz, result, NULL, 0);
+                                buf, bufsz, result,
+                                resp_headers, resp_headers_sz);
         }
     }
     return false;
+}
+
+bool http_client_get_session(http_session_t** psess, const char* url,
+                             uint64_t offset, uint64_t length,
+                             uint8_t* buf, size_t bufsz, http_result_t* result)
+{
+    return get_session_internal(psess, url, offset, length, buf, bufsz,
+                                result, NULL, 0);
+}
+
+bool http_client_get_session_sized(http_session_t** psess, const char* url,
+                                   uint64_t offset, uint64_t length,
+                                   uint8_t* buf, size_t bufsz,
+                                   http_result_t* result,
+                                   uint64_t* resource_size)
+{
+    char headers[2048];
+    uint64_t total = 0;
+
+    if (resource_size) {
+        *resource_size = 0;
+    }
+    headers[0] = '\0';
+    if (!get_session_internal(psess, url, offset, length, buf, bufsz,
+                              result, headers, sizeof(headers))) {
+        return false;
+    }
+    if (resource_size) {
+        if (result->partial && parse_content_range_total(headers, &total)) {
+            *resource_size = total;
+        } else if (!result->partial) {
+            *resource_size = result->total_len;
+        }
+    }
+    return true;
 }
 
 bool http_client_probe(const char* url, uint64_t* total_size, bool* accepts_ranges)

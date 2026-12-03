@@ -1,4 +1,4 @@
-# Remote PKG Installer NextGen: HTTP API Reference
+# OpenRPI: HTTP API Reference
 
 The app serves two APIs on port **12800** (configurable at build time):
 
@@ -128,9 +128,9 @@ BGFT. `..` and `:/` are rejected.
 {
   "status": "success",
   "data": {
-    "name": "Remote PKG Installer NextGen",
-    "version": "0.1.0",
-    "title_id": "RPIN00001",
+    "name": "OpenRPI",
+    "version": "0.0.10",
+    "title_id": "ORPI00001",
     "ip": "192.168.1.20",
     "port": 12800,
     "network": true,

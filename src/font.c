@@ -15,6 +15,8 @@
 static SDL_Texture* s_atlas = NULL;
 static int s_atlas_w = 0;
 static int s_atlas_h = 0;
+static uint32_t s_last_color = 0;
+static bool s_color_set = false;
 
 bool font_init(SDL_Renderer* renderer)
 {
@@ -61,9 +63,11 @@ bool font_init(SDL_Renderer* renderer)
         return false;
     }
 
+    SDL_SetTextureAlphaMod(texture, 255);
     s_atlas = texture;
     s_atlas_w = w;
     s_atlas_h = h;
+    s_color_set = false;
     return true;
 }
 
@@ -73,6 +77,7 @@ void font_fini(void)
         SDL_DestroyTexture(s_atlas);
         s_atlas = NULL;
     }
+    s_color_set = false;
 }
 
 int font_advance(int scale)
@@ -95,9 +100,12 @@ int font_draw(SDL_Renderer* renderer, int x, int y, int scale,
         scale = FONT_SCALE_DEFAULT;
     }
 
-    SDL_SetTextureColorMod(s_atlas, (Uint8)((color >> 16) & 0xFF),
-                           (Uint8)((color >> 8) & 0xFF), (Uint8)(color & 0xFF));
-    SDL_SetTextureAlphaMod(s_atlas, 255);
+    if (!s_color_set || color != s_last_color) {
+        SDL_SetTextureColorMod(s_atlas, (Uint8)((color >> 16) & 0xFF),
+                               (Uint8)((color >> 8) & 0xFF), (Uint8)(color & 0xFF));
+        s_last_color = color;
+        s_color_set = true;
+    }
 
     for (; *text; ++text) {
         unsigned char c = (unsigned char)*text;

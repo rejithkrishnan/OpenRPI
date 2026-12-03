@@ -87,33 +87,86 @@ static bool conn_send_str(OrbisNetId fd, const char* s)
     return conn_send(fd, s, strlen(s));
 }
 
+struct send_buf {
+    char data[4096];
+    size_t used;
+    OrbisNetId fd;
+    bool ok;
+};
+
+static void sb_init(struct send_buf* sb, OrbisNetId fd)
+{
+    sb->used = 0;
+    sb->fd = fd;
+    sb->ok = true;
+}
+
+static void sb_flush(struct send_buf* sb)
+{
+    if (sb->ok && sb->used > 0) {
+        sb->ok = conn_send(sb->fd, sb->data, sb->used);
+        sb->used = 0;
+    }
+}
+
+static void sb_append(struct send_buf* sb, const char* s, size_t len)
+{
+    if (!sb->ok || len == 0) {
+        return;
+    }
+    if (len >= sizeof(sb->data)) {
+        sb_flush(sb);
+        if (sb->ok) {
+            sb->ok = conn_send(sb->fd, s, len);
+        }
+        return;
+    }
+    if (sb->used + len > sizeof(sb->data)) {
+        sb_flush(sb);
+        if (!sb->ok) {
+            return;
+        }
+    }
+    memcpy(sb->data + sb->used, s, len);
+    sb->used += len;
+}
+
 /* Response writers (legacy byte-compatible) */
 
 static void resp_headers_json(OrbisNetId fd)
 {
-    conn_send_str(fd, "HTTP/1.1 200 OK\r\n");
-    conn_send_str(fd, "Content-Type: application/json\r\n");
-    conn_send_str(fd, "Access-Control-Allow-Origin: *\r\n");
-    conn_send_str(fd, "Connection: close\r\n");
-    conn_send_str(fd, "\r\n");
+    static const char hdr[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    conn_send(fd, hdr, sizeof(hdr) - 1);
 }
 
 static void resp_error(OrbisNetId fd, int code, const char* title, const char* error)
 {
-    char head[128];
-    char body[900];
+    char buf[1088];
+    int n;
 
     if (!error) {
         error = "Unknown";
     }
-    snprintf(head, sizeof(head), "HTTP/1.1 %d %s\r\n", code, title);
-    conn_send_str(fd, head);
-    conn_send_str(fd, "Content-Type: application/json\r\n");
-    conn_send_str(fd, "Access-Control-Allow-Origin: *\r\n");
-    conn_send_str(fd, "Connection: close\r\n");
-    conn_send_str(fd, "\r\n");
-    snprintf(body, sizeof(body), "{ \"status\": \"fail\", \"error\": \"%s\" }\n", error);
-    conn_send_str(fd, body);
+    n = snprintf(buf, sizeof(buf),
+                 "HTTP/1.1 %d %s\r\n"
+                 "Content-Type: application/json\r\n"
+                 "Access-Control-Allow-Origin: *\r\n"
+                 "Connection: close\r\n"
+                 "\r\n"
+                 "{ \"status\": \"fail\", \"error\": \"%s\" }\n",
+                 code, title, error);
+    if (n > 0) {
+        size_t len = (size_t)n;
+        if (len >= sizeof(buf)) {
+            len = sizeof(buf) - 1;
+        }
+        conn_send(fd, buf, len);
+    }
 }
 
 static void resp_error_code(OrbisNetId fd, int code)
@@ -180,7 +233,6 @@ static void serve_static_file(OrbisNetId fd, const char* name)
     char head[256];
     struct stat st;
     FILE* f;
-    uint8_t* buf;
     size_t n;
 
     if (strstr(name, "..") || strstr(name, ":/") || name[0] == '/') {
@@ -209,13 +261,25 @@ static void serve_static_file(OrbisNetId fd, const char* name)
              static_content_type(name), (long long)st.st_size);
     conn_send_str(fd, head);
 
-    buf = (uint8_t*)malloc(SERVER_SEND_CHUNK);
-    if (buf) {
-        while ((n = fread(buf, 1, SERVER_SEND_CHUNK, f)) > 0) {
-            if (!conn_send(fd, buf, n)) {
-                break; /* client is gone */
-            }
+    uint8_t stack_buf[4096];
+    uint8_t* buf = stack_buf;
+    size_t chunk_sz = sizeof(stack_buf);
+    bool heap_buf = false;
+
+    if (st.st_size > (off_t)sizeof(stack_buf)) {
+        uint8_t* p = (uint8_t*)malloc(SERVER_SEND_CHUNK);
+        if (p) {
+            buf = p;
+            chunk_sz = SERVER_SEND_CHUNK;
+            heap_buf = true;
         }
+    }
+    while ((n = fread(buf, 1, chunk_sz, f)) > 0) {
+        if (!conn_send(fd, buf, n)) {
+            break; /* client is gone */
+        }
+    }
+    if (heap_buf) {
         free(buf);
     }
     fclose(f);
@@ -761,17 +825,22 @@ static void handle_v2_jobs(OrbisNetId fd, const char* path)
         }
 
         resp_headers_json(fd);
-        conn_send_str(fd, "{\"status\":\"success\",\"data\":{\"jobs\":[");
-        for (i = 0; i < snap.count; ++i) {
-            char item[900];
+        {
+            struct send_buf sb;
+            sb_init(&sb, fd);
+            sb_append(&sb, "{\"status\":\"success\",\"data\":{\"jobs\":[", 36);
+            for (i = 0; i < snap.count && sb.ok; ++i) {
+                char item[900];
 
-            if (i > 0) {
-                conn_send_str(fd, ",");
+                if (i > 0) {
+                    sb_append(&sb, ",", 1);
+                }
+                v2_task_json(&snap.items[i], item, sizeof(item));
+                sb_append(&sb, item, strlen(item));
             }
-            v2_task_json(&snap.items[i], item, sizeof(item));
-            conn_send_str(fd, item);
+            sb_append(&sb, "]}}\n", 4);
+            sb_flush(&sb);
         }
-        conn_send_str(fd, "]}}\n");
         free(snap.items);
         return;
     }
@@ -873,22 +942,25 @@ static void handle_v2_logs(OrbisNetId fd)
     char esc[LOG_RING_ENTRY_MAX * 2];
     int count = log_ring_count();
     int i;
+    struct send_buf sb;
 
     resp_headers_json(fd);
-    conn_send_str(fd, "{\"status\":\"success\",\"data\":{\"logs\":[");
-    for (i = 0; i < count; ++i) {
+    sb_init(&sb, fd);
+    sb_append(&sb, "{\"status\":\"success\",\"data\":{\"logs\":[", 36);
+    for (i = 0; i < count && sb.ok; ++i) {
         if (!log_ring_get(i, entry, sizeof(entry))) {
             break;
         }
         if (i > 0) {
-            conn_send_str(fd, ",");
+            sb_append(&sb, ",", 1);
         }
         json_escape(entry, esc, sizeof(esc));
-        conn_send_str(fd, "\"");
-        conn_send_str(fd, esc);
-        conn_send_str(fd, "\"");
+        sb_append(&sb, "\"", 1);
+        sb_append(&sb, esc, strlen(esc));
+        sb_append(&sb, "\"", 1);
     }
-    conn_send_str(fd, "]}}\n");
+    sb_append(&sb, "]}}\n", 4);
+    sb_flush(&sb);
 }
 
 static void handle_v2_install(OrbisNetId fd, const char* body, size_t body_len)
@@ -984,13 +1056,15 @@ static void route(OrbisNetId fd, const char* method, const char* path,
 {
     /* Browser-based frontends send a preflight before JSON POST requests. */
     if (strcmp(method, "OPTIONS") == 0) {
-        conn_send_str(fd, "HTTP/1.1 204 No Content\r\n");
-        conn_send_str(fd, "Access-Control-Allow-Origin: *\r\n");
-        conn_send_str(fd, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-        conn_send_str(fd, "Access-Control-Allow-Headers: Content-Type\r\n");
-        conn_send_str(fd, "Access-Control-Max-Age: 86400\r\n");
-        conn_send_str(fd, "Content-Length: 0\r\n");
-        conn_send_str(fd, "Connection: close\r\n\r\n");
+        static const char preflight[] =
+            "HTTP/1.1 204 No Content\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "Access-Control-Allow-Headers: Content-Type\r\n"
+            "Access-Control-Max-Age: 86400\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n";
+        conn_send(fd, preflight, sizeof(preflight) - 1);
         return;
     }
     if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) {
@@ -1400,14 +1474,14 @@ bool server_start(int port)
      * first left a window where the thread read s_running == false and
      * exited immediately, leaving the server "running" but dead. */
     s_listen_fd = fd;
-    s_port = port;
-    s_running = true;
+    __atomic_store_n(&s_port, port, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_running, true, __ATOMIC_RELEASE);
 
     if (pthread_create(&s_thread, NULL, accept_thread, NULL) != 0) {
         LOG_ERROR("server: pthread_create failed");
-        s_running = false;
+        __atomic_store_n(&s_running, false, __ATOMIC_RELEASE);
         s_listen_fd = -1;
-        s_port = 0;
+        __atomic_store_n(&s_port, 0, __ATOMIC_RELEASE);
         sceNetSocketClose(fd);
         goto out;
     }
@@ -1463,19 +1537,19 @@ void server_stop(void)
     }
 
     pthread_mutex_lock(&s_lock);
-    s_stopping = false;
+    __atomic_store_n(&s_stopping, false, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&s_stop_cv);
     pthread_mutex_unlock(&s_lock);
-    s_port = 0;
+    __atomic_store_n(&s_port, 0, __ATOMIC_RELEASE);
     LOG_INFO("server stopped");
 }
 
 bool server_is_running(void)
 {
-    return s_running;
+    return __atomic_load_n(&s_running, __ATOMIC_ACQUIRE);
 }
 
 int server_port(void)
 {
-    return s_port;
+    return __atomic_load_n(&s_port, __ATOMIC_ACQUIRE);
 }

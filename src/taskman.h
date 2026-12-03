@@ -81,6 +81,10 @@ bool taskman_get(int id, task_info_t* out);
 bool taskman_find_by_bgft(int bgft_task_id, task_info_t* out);
 int taskman_count(void);
 
+/* Monotonically incremented whenever the task registry changes (creation,
+ * state transition, or progress update). Safe to poll lock-free. */
+uint64_t taskman_generation(void);
+
 /* Iterates all jobs (snapshot copies); callback returns false to stop. */
 typedef bool (*taskman_visit_t)(const task_info_t* info, void* arg);
 void taskman_foreach(taskman_visit_t cb, void* arg);

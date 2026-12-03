@@ -132,6 +132,9 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
     uint8_t* table_buf = NULL;
     uint8_t* sfo_buf = NULL;
     uint8_t* icon_buf = NULL;
+    http_session_t* sess0 = NULL;
+    uint64_t piece0_size = 0;
+    bool piece0_ranged = false;
     pkg_header_info_t hdr;
     pkg_entry_t entry;
     uint64_t* piece_sizes = NULL;
@@ -193,14 +196,16 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
     snprintf(icon_url_path, sizeof(icon_url_path),
              "/user" INSTALLER_WORK_DIR "/%s.png", tmp_name);
 
-    /* 1. pkg header from piece 0. */
+    /* 1. pkg header from piece 0 (keep-alive session reused for steps 2-3). */
     hdr_buf = (uint8_t*)malloc(PKG_HEADER_SIZE);
     if (!hdr_buf) {
         INSTALL_FAIL("out of memory");
     }
     {
         http_result_t r;
-        if (!http_client_get(urls[0], 0, PKG_HEADER_SIZE, hdr_buf, PKG_HEADER_SIZE, &r)) {
+        if (!http_client_get_session_sized(&sess0, urls[0], 0, PKG_HEADER_SIZE,
+                                           hdr_buf, PKG_HEADER_SIZE, &r,
+                                           &piece0_size)) {
             INSTALL_FAIL("unable to download pkg header from '%s'", urls[0]);
         }
         if (!HTTP_IS_OK(r.status)) {
@@ -213,6 +218,7 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
             INSTALL_FAIL("server ignored the range request for '%s' (HTTP %d)",
                          urls[0], r.status);
         }
+        piece0_ranged = (piece0_size > 0);
     }
     if (!pkg_parse_header(hdr_buf, PKG_HEADER_SIZE, &hdr)) {
         INSTALL_FAIL("invalid pkg format for '%s'", urls[0]);
@@ -230,8 +236,8 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
         if (!table_buf) {
             INSTALL_FAIL("out of memory");
         }
-        if (!http_client_get(urls[0], hdr.entry_table_offset, table_size,
-                             table_buf, table_size, &r)) {
+        if (!http_client_get_session(&sess0, urls[0], hdr.entry_table_offset,
+                                     table_size, table_buf, table_size, &r)) {
             INSTALL_FAIL("unable to download entry table for '%s'", urls[0]);
         }
         if (!HTTP_IS_OK(r.status) || r.body_len != table_size) {
@@ -263,8 +269,8 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
                 if (!sfo_buf) {
                     INSTALL_FAIL("out of memory");
                 }
-                if (!http_client_get(urls[0], entry.offset, sfo_size,
-                                     sfo_buf, sfo_size, &r) ||
+                if (!http_client_get_session(&sess0, urls[0], entry.offset,
+                                             sfo_size, sfo_buf, sfo_size, &r) ||
                     !HTTP_IS_OK(r.status) || r.body_len != sfo_size) {
                     INSTALL_FAIL("unable to download param.sfo for '%s'", urls[0]);
                 }
@@ -279,8 +285,8 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
                 if (!icon_buf) {
                     INSTALL_FAIL("out of memory");
                 }
-                if (!http_client_get(urls[0], entry.offset, icon_size,
-                                     icon_buf, icon_size, &r) ||
+                if (!http_client_get_session(&sess0, urls[0], entry.offset,
+                                             icon_size, icon_buf, icon_size, &r) ||
                     !HTTP_IS_OK(r.status) || r.body_len != icon_size) {
                     INSTALL_FAIL("unable to download icon0.png for '%s'", urls[0]);
                 }
@@ -289,6 +295,8 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
                 }
             }
         }
+        http_session_close(sess0);
+        sess0 = NULL;
         if (!sfo_buf || sfo_size == 0) {
             INSTALL_FAIL("no param.sfo entry for '%s'", urls[0]);
         }
@@ -323,7 +331,10 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
             INSTALL_FAIL("out of memory");
         }
         for (i = 0; i < url_count; ++i) {
-            if (!http_client_probe(urls[i], &piece_sizes[i], &ranges_ok[i])) {
+            if (i == 0 && piece0_size > 0) {
+                piece_sizes[0] = piece0_size;
+                ranges_ok[0] = piece0_ranged;
+            } else if (!http_client_probe(urls[i], &piece_sizes[i], &ranges_ok[i])) {
                 free(ranges_ok);
                 INSTALL_FAIL("unable to probe '%s'", urls[i]);
             }
@@ -395,7 +406,6 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
         case PKG_CONTENT_TYPE_DP: package_type = "PS4DP"; break;
         default:
             INSTALL_FAIL("unsupported content type 0x%02X", hdr.content_type);
-            return false;
     }
 
     snprintf(content_url, sizeof(content_url), "http://%s:%d/static/%s.json",
@@ -439,6 +449,7 @@ err:
         unlink(icon_path);
         out->bgft_error = bgft_error;
     }
+    http_session_close(sess0);
     free(hdr_buf);
     free(table_buf);
     free(sfo_buf);

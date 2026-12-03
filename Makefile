@@ -9,10 +9,10 @@
 # See README.md and .github/workflows/build.yml for a working CI recipe.
 
 # Package metadata.
-TITLE       := Remote PKG Installer NextGen
+TITLE       := OpenRPI
 VERSION     := 0.0.10
-TITLE_ID    := RPIN00001
-CONTENT_ID  := IV0000-RPIN00001_00-RPINEXTGEN000000
+TITLE_ID    := ORPI00001
+CONTENT_ID  := IV0000-ORPI00001_00-OPENRPI000000000
 
 # Libraries linked into the ELF.
 LIBS        := -lc -lkernel -lc++ \

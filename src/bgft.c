@@ -318,7 +318,6 @@ bool bgft_get_progress(int task_id, SceBgftTaskProgress* progress, int* error)
     }
     memset(progress, 0, sizeof(*progress));
     ret = sceBgftServiceDownloadGetProgress((SceBgftTaskId)task_id, progress);
-    if (ret != 0) bgft_diag_ret("progress", ret);
     if (ret != 0) {
         if (error) *error = ret;
         return false;

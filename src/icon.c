@@ -23,11 +23,11 @@ SDL_Texture* icon_load(SDL_Renderer* renderer, const char* path,
     unsigned char* file_buf = NULL;
     unsigned char* rgba = NULL;
     SDL_Texture* texture = NULL;
+    SDL_Surface* surface;
     int w = 0;
     int h = 0;
     int n = 0;
-    uint32_t* pixels = NULL;
-    int i;
+    int y, x;
 
     f = fopen(path, "rb");
     if (!f) {
@@ -57,25 +57,22 @@ SDL_Texture* icon_load(SDL_Renderer* renderer, const char* path,
         return NULL;
     }
 
-    /* RGBA byte order (stb) -> ARGB8888 pixel words (SDL). */
-    pixels = (uint32_t*)malloc((size_t)w * h * sizeof(uint32_t));
-    if (pixels) {
-        for (i = 0; i < w * h; ++i) {
-            pixels[i] = ((uint32_t)rgba[i * 4 + 3] << 24) |
-                        ((uint32_t)rgba[i * 4 + 2] << 16) |
-                        ((uint32_t)rgba[i * 4 + 1] << 8) |
-                        (uint32_t)rgba[i * 4 + 0];
-        }
-        {
-            SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormat(
-                0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
-            if (surface) {
-                memcpy(surface->pixels, pixels, (size_t)w * h * sizeof(uint32_t));
-                texture = SDL_CreateTextureFromSurface(renderer, surface);
-                SDL_FreeSurface(surface);
+    /* Swizzle RGBA (stb) -> ARGB8888 directly into the SDL surface. */
+    surface = SDL_CreateRGBSurfaceWithFormat(
+        0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (surface) {
+        for (y = 0; y < h; ++y) {
+            uint32_t* dst = (uint32_t*)((uint8_t*)surface->pixels + (size_t)y * surface->pitch);
+            const unsigned char* src = rgba + (size_t)y * (size_t)w * 4;
+            for (x = 0; x < w; ++x) {
+                dst[x] = ((uint32_t)src[x * 4 + 3] << 24) |
+                         ((uint32_t)src[x * 4 + 2] << 16) |
+                         ((uint32_t)src[x * 4 + 1] << 8) |
+                         (uint32_t)src[x * 4 + 0];
             }
         }
-        free(pixels);
+        texture = SDL_CreateTextureFromSurface(renderer, surface);
+        SDL_FreeSurface(surface);
     }
     free(rgba);
 

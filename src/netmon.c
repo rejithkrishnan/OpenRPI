@@ -29,11 +29,13 @@ struct netmon_sub {
 
 static pthread_t s_thread;
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t s_ip_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool s_started = false;
 static bool s_up = false;
 static bool s_stack_ready = false;
 static int s_mem_id = -1;
 static int s_netctl_state = NETMON_STATE_DISCONNECTED;
+static char s_ip_cached[16] = "";
 static struct netmon_sub s_subs[NETMON_MAX_SUBSCRIBERS];
 
 static void stack_init(void)
@@ -67,7 +69,7 @@ static void stack_init(void)
     }
     s_mem_id = ret;
 
-    s_stack_ready = true;
+    __atomic_store_n(&s_stack_ready, true, __ATOMIC_RELEASE);
     diag_note("net-stack");
     LOG_INFO("network stack ready (mem id %d)", s_mem_id);
 }
@@ -76,10 +78,10 @@ static void stack_term(void)
 {
     int mem_id;
 
-    if (!s_stack_ready) {
+    if (!__atomic_load_n(&s_stack_ready, __ATOMIC_ACQUIRE)) {
         return;
     }
-    s_stack_ready = false;
+    __atomic_store_n(&s_stack_ready, false, __ATOMIC_RELEASE);
     mem_id = s_mem_id;
     s_mem_id = -1;
 
@@ -101,20 +103,36 @@ static void notify(bool up)
     pthread_mutex_unlock(&s_lock);
 }
 
-static void set_up(bool up)
+static void refresh_ip_cache(bool up)
 {
-    if (s_up == up) {
-        return;
-    }
-    s_up = up;
-    diag_note(up ? "net-up" : "net-down");
+    char ip[16] = { 0 };
+
     if (up) {
-        char ip[16] = { 0 };
         OrbisNetCtlInfo info;
         memset(&info, 0, sizeof(info));
         if (sceNetCtlGetInfo(ORBIS_NET_CTL_INFO_IP_ADDRESS, &info) == 0) {
             strlcpy(ip, info.ip_address, sizeof(ip));
         }
+    }
+    pthread_mutex_lock(&s_ip_lock);
+    strlcpy(s_ip_cached, ip, sizeof(s_ip_cached));
+    pthread_mutex_unlock(&s_ip_lock);
+}
+
+static void set_up(bool up)
+{
+    if (__atomic_load_n(&s_up, __ATOMIC_RELAXED) == up) {
+        if (up) {
+            refresh_ip_cache(true);
+        }
+        return;
+    }
+    refresh_ip_cache(up);
+    __atomic_store_n(&s_up, up, __ATOMIC_RELEASE);
+    diag_note(up ? "net-up" : "net-down");
+    if (up) {
+        char ip[16];
+        netmon_get_ip(ip, sizeof(ip));
         LOG_INFO("network up: %s", ip[0] ? ip : "ip unknown");
     } else {
         LOG_WARN("network down");
@@ -126,11 +144,11 @@ static void* netmon_thread(void* arg)
 {
     (void)arg;
 
-    while (s_started) {
+    while (__atomic_load_n(&s_started, __ATOMIC_ACQUIRE)) {
         int state = NETMON_STATE_DISCONNECTED;
         int ret;
 
-        if (!s_stack_ready) {
+        if (!__atomic_load_n(&s_stack_ready, __ATOMIC_RELAXED)) {
             stack_init();
         }
 
@@ -173,10 +191,10 @@ bool netmon_start(void)
 
 void netmon_stop(void)
 {
-    if (!s_started) {
+    if (!__atomic_load_n(&s_started, __ATOMIC_ACQUIRE)) {
         return;
     }
-    s_started = false;
+    __atomic_store_n(&s_started, false, __ATOMIC_RELEASE);
     pthread_join(s_thread, NULL);
 
     set_up(false);
@@ -219,30 +237,26 @@ void netmon_unsubscribe(int sub_id)
 
 bool netmon_is_up(void)
 {
-    return s_up;
+    return __atomic_load_n(&s_up, __ATOMIC_ACQUIRE);
 }
 
 bool netmon_get_ip(char* out, size_t outsz)
 {
-    OrbisNetCtlInfo info;
-
     if (!out || outsz == 0) {
         return false;
     }
     out[0] = '\0';
 
-    if (!s_up) {
+    if (!__atomic_load_n(&s_up, __ATOMIC_ACQUIRE)) {
         return false;
     }
-    memset(&info, 0, sizeof(info));
-    if (sceNetCtlGetInfo(ORBIS_NET_CTL_INFO_IP_ADDRESS, &info) != 0) {
-        return false;
-    }
-    strlcpy(out, info.ip_address, outsz);
+    pthread_mutex_lock(&s_ip_lock);
+    strlcpy(out, s_ip_cached, outsz);
+    pthread_mutex_unlock(&s_ip_lock);
     return out[0] != '\0';
 }
 
 int netmon_mem_id(void)
 {
-    return s_stack_ready ? s_mem_id : -1;
+    return __atomic_load_n(&s_stack_ready, __ATOMIC_ACQUIRE) ? s_mem_id : -1;
 }
