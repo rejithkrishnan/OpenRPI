@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Remote PKG Installer NextGen asset generator (icon0/pic0/pic1).
+OpenRPI asset generator (pic0/pic1, plus optional fallback icon0).
 
-Generates the app icon (512x512) and splash screens (1920x1080) in the
-dark-tech theme. Requires Pillow. Committed outputs live in sce_sys/.
+Generates the splash screens (1920x1080) in the dark-tech theme.
+Requires Pillow. Committed outputs live in sce_sys/.
 
-Usage: python3 tools/gen_assets.py
+Usage: python3 tools/gen_assets.py [--icon]
 """
 
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -101,9 +102,10 @@ def gen_splash(path: str, title: str) -> None:
 
 def main() -> None:
     SCE_SYS.mkdir(parents=True, exist_ok=True)
-    gen_icon()
-    gen_splash("pic0.png", "Remote PKG Installer NextGen")
-    gen_splash("pic1.png", "Remote PKG Installer NextGen")
+    if "--icon" in sys.argv:
+        gen_icon()
+    gen_splash("pic0.png", "OpenRPI")
+    gen_splash("pic1.png", "OpenRPI")
     print("assets written to sce_sys/")
 
 

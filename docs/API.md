@@ -129,7 +129,7 @@ BGFT. `..` and `:/` are rejected.
   "status": "success",
   "data": {
     "name": "OpenRPI",
-    "version": "0.0.10",
+    "version": "0.0.11",
     "title_id": "ORPI00001",
     "ip": "192.168.1.20",
     "port": 12800,
