@@ -23,6 +23,7 @@
 #include <orbis/_types/sysmodule.h>
 
 #include <string.h>
+#include <time.h>
 
 /* Left-stick synthesis thresholds around the resting position (0x78). */
 #define STICK_CENTER   0x78
@@ -30,8 +31,35 @@
 #define STICK_MIN      (STICK_CENTER - STICK_THRESH)
 #define STICK_MAX      (STICK_CENTER + STICK_THRESH)
 
+/* Hold-to-repeat timings (ms) for directional inputs only. */
+#define REPEAT_DELAY_MS    380ULL
+#define REPEAT_INTERVAL_MS  85ULL
+
+static const uint32_t REPEAT_DIRS[4] = {
+    ORBIS_PAD_BUTTON_UP,
+    ORBIS_PAD_BUTTON_DOWN,
+    ORBIS_PAD_BUTTON_LEFT,
+    ORBIS_PAD_BUTTON_RIGHT,
+};
+
+struct dir_repeat {
+    uint64_t next_repeat_ms;
+    bool active;
+};
+
 static int s_handle = -1;
 static uint32_t s_last_buttons = 0;
+static struct dir_repeat s_dir_repeat[4];
+
+static uint64_t mono_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 bool pad_init(int user_id)
 {
@@ -63,6 +91,7 @@ bool pad_init(int user_id)
      * pressed after startup, not for whatever state the pad happened to
      * be in when the handle was opened.
      */
+    memset(s_dir_repeat, 0, sizeof(s_dir_repeat));
     memset(&data, 0, sizeof(data));
     if (scePadReadState(s_handle, &data) == 0 && data.connected) {
         s_last_buttons = data.buttons;
@@ -81,6 +110,7 @@ void pad_fini(void)
         s_handle = -1;
     }
     s_last_buttons = 0;
+    memset(s_dir_repeat, 0, sizeof(s_dir_repeat));
 }
 
 uint32_t pad_poll(void)
@@ -88,6 +118,8 @@ uint32_t pad_poll(void)
     OrbisPadData data;
     uint32_t current;
     uint32_t pressed;
+    uint64_t now;
+    size_t i;
 
     if (s_handle < 0) {
         return 0;
@@ -97,6 +129,7 @@ uint32_t pad_poll(void)
     if (scePadReadState(s_handle, &data) != 0 || !data.connected) {
         /* Disconnected pad: drop the baseline so a reconnect starts fresh. */
         s_last_buttons = 0;
+        memset(s_dir_repeat, 0, sizeof(s_dir_repeat));
         return 0;
     }
 
@@ -117,6 +150,27 @@ uint32_t pad_poll(void)
     }
 
     pressed = current & ~s_last_buttons;
+    now = mono_ms();
+
+    for (i = 0; i < sizeof(REPEAT_DIRS) / sizeof(REPEAT_DIRS[0]); ++i) {
+        uint32_t mask = REPEAT_DIRS[i];
+
+        if (!(current & mask)) {
+            s_dir_repeat[i].active = false;
+            s_dir_repeat[i].next_repeat_ms = 0;
+            continue;
+        }
+
+        if (!(s_last_buttons & mask)) {
+            /* Initial press already emitted via edge detection above. */
+            s_dir_repeat[i].active = true;
+            s_dir_repeat[i].next_repeat_ms = now + REPEAT_DELAY_MS;
+        } else if (s_dir_repeat[i].active && now >= s_dir_repeat[i].next_repeat_ms) {
+            pressed |= mask;
+            s_dir_repeat[i].next_repeat_ms = now + REPEAT_INTERVAL_MS;
+        }
+    }
+
     s_last_buttons = current;
     return pressed;
 }
