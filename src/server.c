@@ -17,6 +17,7 @@
 #include "taskman.h"
 #include "util.h"
 #include "version.h"
+#include "web_ui.h"
 
 #include <orbis/Net.h>
 #include <orbis/_types/net.h>
@@ -182,6 +183,29 @@ static void resp_success(OrbisNetId fd)
 {
     resp_headers_json(fd);
     conn_send_str(fd, "{ \"status\": \"success\" }\n");
+}
+
+static void serve_web_ui(OrbisNetId fd, bool head_only)
+{
+    char head[256];
+    size_t len = sizeof(WEB_UI_HTML) - 1;
+    int n;
+
+    n = snprintf(head, sizeof(head),
+                 "HTTP/1.1 200 OK\r\n"
+                 "Content-Type: text/html; charset=utf-8\r\n"
+                 "Content-Length: %zu\r\n"
+                 "Cache-Control: no-cache\r\n"
+                 "Access-Control-Allow-Origin: *\r\n"
+                 "Connection: close\r\n"
+                 "\r\n",
+                 len);
+    if (n <= 0 || (size_t)n >= sizeof(head) || !conn_send(fd, head, (size_t)n)) {
+        return;
+    }
+    if (!head_only) {
+        conn_send(fd, WEB_UI_HTML, len);
+    }
 }
 
 /* JSON string escaping for embedding values in responses. */
@@ -736,9 +760,11 @@ static void handle_api_find_task(OrbisNetId fd, const char* body, size_t body_le
 static void v2_task_json(const task_info_t* t, char* out, size_t outsz)
 {
     char title_esc[512];
+    char sysver_esc[32];
     char state[24];
 
     json_escape(t->title, title_esc, sizeof(title_esc));
+    json_escape(t->system_ver, sysver_esc, sizeof(sysver_esc));
     switch (t->state) {
         case TASK_STATE_PENDING: snprintf(state, sizeof(state), "pending"); break;
         case TASK_STATE_PREPARING: snprintf(state, sizeof(state), "preparing"); break;
@@ -755,20 +781,31 @@ static void v2_task_json(const task_info_t* t, char* out, size_t outsz)
     snprintf(out, outsz,
              "{\"id\":%d,\"bgft_task_id\":%d,\"state\":\"%s\","
              "\"title\":\"%s\",\"content_id\":\"%s\","
-             "\"app_ver\":\"%s\",\"content_type\":\"%s\",\"pieces\":%u,"
+             "\"app_ver\":\"%s\",\"system_ver\":\"%s\","
+             "\"content_type\":\"%s\",\"pieces\":%u,"
              "\"package_size\":%llu,"
              "\"transferred\":%llu,\"length_total\":%llu,"
              "\"percent\":%d,\"speed_bps\":%.0f,"
+             "\"avg_speed_bps\":%.0f,\"peak_speed_bps\":%.0f,"
+             "\"elapsed_sec\":%llu,"
+             "\"preparing_percent\":%d,\"local_copy_percent\":%d,"
+             "\"piece_length\":%llu,\"piece_transferred\":%llu,"
              "\"is_patch\":%s,\"error\":%d,"
              "\"rest_sec\":%u,\"num_index\":%u,\"num_total\":%u}",
              t->id, t->bgft_task_id, state, title_esc, t->content_id,
              t->app_ver[0] ? t->app_ver : "",
+             sysver_esc,
              t->content_type[0] ? t->content_type : "",
              t->piece_count,
              (unsigned long long)t->package_size,
              (unsigned long long)t->transferred_total,
              (unsigned long long)t->length_total,
              t->percent, t->speed_bps,
+             t->avg_speed_bps, t->peak_speed_bps,
+             (unsigned long long)(t->elapsed_ms / 1000u),
+             t->preparing_percent, t->local_copy_percent,
+             (unsigned long long)t->length,
+             (unsigned long long)t->transferred,
              t->is_patch ? "true" : "false", t->error,
              t->rest_sec_total, t->num_index, t->num_total);
 }
@@ -830,7 +867,7 @@ static void handle_v2_jobs(OrbisNetId fd, const char* path)
             sb_init(&sb, fd);
             sb_append(&sb, "{\"status\":\"success\",\"data\":{\"jobs\":[", 36);
             for (i = 0; i < snap.count && sb.ok; ++i) {
-                char item[900];
+                char item[2048];
 
                 if (i > 0) {
                     sb_append(&sb, ",", 1);
@@ -848,8 +885,8 @@ static void handle_v2_jobs(OrbisNetId fd, const char* path)
     {
         int id = atoi(path);
         task_info_t t;
-        char item[900];
-        char resp[1100];
+        char item[2048];
+        char resp[2200];
 
         if (!taskman_get(id, &t)) {
             resp_error(fd, 404, "Not found", "Job not found");
@@ -884,6 +921,18 @@ static void handle_v2_job_op(OrbisNetId fd, int id, const char* op)
     } else {
         resp_error_code(fd, error);
     }
+}
+
+static void handle_v2_jobs_clear(OrbisNetId fd)
+{
+    int cleared = taskman_clear_finished();
+    char resp[128];
+
+    resp_headers_json(fd);
+    snprintf(resp, sizeof(resp),
+             "{\"status\":\"success\",\"data\":{\"cleared\":%d}}\n",
+             cleared);
+    conn_send_str(fd, resp);
 }
 
 static void handle_v2_system(OrbisNetId fd)
@@ -1052,7 +1101,7 @@ static void handle_v2_install(OrbisNetId fd, const char* body, size_t body_len)
 /* Request routing */
 
 static void route(OrbisNetId fd, const char* method, const char* path,
-                  const char* body, size_t body_len)
+                  bool wants_html, const char* body, size_t body_len)
 {
     /* Browser-based frontends send a preflight before JSON POST requests. */
     if (strcmp(method, "OPTIONS") == 0) {
@@ -1068,8 +1117,17 @@ static void route(OrbisNetId fd, const char* method, const char* path,
         return;
     }
     if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) {
+        bool head_only = (strcmp(method, "HEAD") == 0);
         if (strcmp(path, "/") == 0) {
-            handle_v2_system(fd);
+            if (wants_html) {
+                serve_web_ui(fd, head_only);
+            } else {
+                handle_v2_system(fd);
+            }
+            return;
+        }
+        if (strcmp(path, "/web") == 0 || strcmp(path, "/web/") == 0) {
+            serve_web_ui(fd, head_only);
             return;
         }
         if (util_starts_with(path, "/static/")) {
@@ -1164,6 +1222,10 @@ static void route(OrbisNetId fd, const char* method, const char* path,
             handle_v2_install(fd, body, body_len);
             return;
         }
+        if (strcmp(path, "/api/v2/jobs/clear") == 0) {
+            handle_v2_jobs_clear(fd);
+            return;
+        }
         if (util_starts_with(path, "/api/v2/jobs/")) {
             const char* rest = path + 13;
             int id = atoi(rest);
@@ -1190,9 +1252,27 @@ static void route(OrbisNetId fd, const char* method, const char* path,
 struct http_request {
     char method[8];
     char path[1024];
+    bool wants_html;
     char* body;
     size_t body_len;
 };
+
+static bool header_line_contains_ci(const char* line, const char* end,
+                                    const char* needle)
+{
+    size_t nlen = strlen(needle);
+    const char* p;
+
+    if (nlen == 0 || (size_t)(end - line) < nlen) {
+        return false;
+    }
+    for (p = line; p + nlen <= end; ++p) {
+        if (strncasecmp(p, needle, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static bool conn_read_request(OrbisNetId fd, struct http_request* req)
 {
@@ -1201,6 +1281,10 @@ static bool conn_read_request(OrbisNetId fd, struct http_request* req)
     size_t cap = SERVER_REQ_HEAD_MAX + 16;
     char* header_end = NULL;
     char* headers_start = NULL;
+
+    req->wants_html = false;
+    req->body = NULL;
+    req->body_len = 0;
 
     buf = (char*)malloc(cap);
     if (!buf) {
@@ -1258,24 +1342,27 @@ static bool conn_read_request(OrbisNetId fd, struct http_request* req)
         /* restore for body handling below (not needed, header_end is set) */
     }
 
-    /* Content-Length + body. */
-    req->body = NULL;
-    req->body_len = 0;
+    /* Headers: Accept + Content-Length + body. */
     {
         const char* cl = NULL;
         char* p;
 
-        /* Case-insensitive search for Content-Length. */
+        /* Case-insensitive search for Content-Length and Accept. */
         for (p = headers_start; p < header_end; ) {
-            if (strncasecmp(p, "Content-Length:", 15) == 0) {
+            char* eol = strchr(p, '\n');
+            const char* line_end = eol ? eol : header_end;
+
+            if (!cl && strncasecmp(p, "Content-Length:", 15) == 0) {
                 cl = p + 15;
+            } else if (strncasecmp(p, "Accept:", 7) == 0) {
+                if (header_line_contains_ci(p + 7, line_end, "text/html")) {
+                    req->wants_html = true;
+                }
+            }
+            if (!eol) {
                 break;
             }
-            p = strchr(p, '\n');
-            if (!p) {
-                break;
-            }
-            ++p;
+            p = eol + 1;
         }
 
         if (cl) {
@@ -1324,7 +1411,7 @@ static void* conn_thread(void* arg)
     struct http_request req;
 
     if (conn_read_request(fd, &req)) {
-        route(fd, req.method, req.path, req.body, req.body_len);
+        route(fd, req.method, req.path, req.wants_html, req.body, req.body_len);
         free(req.body);
     } else {
         resp_error(fd, 400, "Bad request", "Malformed request");
