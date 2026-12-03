@@ -63,11 +63,13 @@
 /* Pkg info presentation. */
 #define UI_ICON_BOX     112  /* icon box in a card */
 #define UI_ICON_BIG     128  /* icon box in the details panel */
-#define UI_DETAIL_H     216  /* expandable details panel height */
+#define UI_DETAIL_H     264  /* expandable details panel height */
+#define UI_FILTER_H     42   /* filter bar height in Transfers view */
 #define UI_ICON_CACHE   16   /* decoded icon textures kept around */
 
-#define UI_LOG_VISIBLE  20   /* lines shown in the Activity Log tab */
-#define UI_TOAST_MS     2600
+#define UI_LOG_VISIBLE   20   /* lines shown in the Activity Log tab */
+#define UI_TOAST_MS      2600
+#define UI_CONFIRM_MS    3000
 
 enum ui_tab {
     TAB_TRANSFERS = 0,
@@ -76,12 +78,22 @@ enum ui_tab {
     TAB_COUNT     = 3
 };
 
+enum ui_filter {
+    FILTER_ALL      = 0,
+    FILTER_ACTIVE   = 1,
+    FILTER_FINISHED = 2,
+    FILTER_COUNT    = 3
+};
+
 static int s_tab = TAB_TRANSFERS;
+static int s_filter = FILTER_ALL;
 static int s_selected = 0;
 static int s_scroll = 0;
 static int s_log_scroll = 0;        /* lines scrolled back from the newest */
 static Uint32 s_last_action = 0;
 static bool s_details = false;      /* TRI: expand selected card's pkg info */
+static int s_confirm_stop_id = -1;
+static Uint32 s_confirm_stop_at = 0;
 static SDL_Renderer* s_renderer = NULL;
 
 /* Brief status toast for controller feedback. */
@@ -128,11 +140,16 @@ static void draw_rect_thick(SDL_Renderer* r, int x, int y, int w, int h,
     }
 }
 
-static void set_toast(uint32_t col, const char* msg)
+static void set_toast_ms(uint32_t col, const char* msg, Uint32 duration_ms)
 {
     snprintf(s_toast_msg, sizeof(s_toast_msg), "%s", msg ? msg : "");
     s_toast_col = col;
-    s_toast_until = SDL_GetTicks() + UI_TOAST_MS;
+    s_toast_until = SDL_GetTicks() + duration_ms;
+}
+
+static void set_toast(uint32_t col, const char* msg)
+{
+    set_toast_ms(col, msg, UI_TOAST_MS);
 }
 
 static uint32_t state_text_color(task_state_t state)
@@ -184,6 +201,12 @@ static const char* error_hint(int error)
     switch ((uint32_t)error) {
         case 0x80990088u: /* SCE_BGFT_ERROR_SAME_APPLICATION_ALREADY_INSTALLED (bgft.h) */
             return "Already installed";
+        case 0x80990015u:
+            return "App already installed or running";
+        case 0x80990004u:
+            return "Insufficient storage space";
+        case 0x80431064u:
+            return "Source host unreachable or refused";
         case 0x80010002u: /* ENXIO: BGFT not initialized / no foreground user (bgft.c) */
             return "Transfer service unavailable";
         case 0x80010016u: /* EINVAL: action not valid for this transfer state */
@@ -204,6 +227,29 @@ static void format_eta(uint32_t rest_sec, char* out, size_t outsz)
     }
 }
 
+static void format_elapsed(uint64_t elapsed_ms, task_state_t state,
+                           char* out, size_t outsz)
+{
+    uint64_t sec;
+
+    if (elapsed_ms == 0 &&
+        (state == TASK_STATE_PENDING || state == TASK_STATE_UNKNOWN)) {
+        snprintf(out, outsz, "--");
+        return;
+    }
+    sec = elapsed_ms / 1000u;
+    if (sec >= 3600u) {
+        snprintf(out, outsz, "%lluh%02llum%02llus",
+                 (unsigned long long)(sec / 3600u),
+                 (unsigned long long)((sec % 3600u) / 60u),
+                 (unsigned long long)(sec % 60u));
+    } else {
+        snprintf(out, outsz, "%02llu:%02llu",
+                 (unsigned long long)(sec / 60u),
+                 (unsigned long long)(sec % 60u));
+    }
+}
+
 static void format_speed(double bps, char* out, size_t outsz)
 {
     if (bps <= 0.0) {
@@ -215,6 +261,105 @@ static void format_speed(double bps, char* out, size_t outsz)
     } else {
         snprintf(out, outsz, "%.0f B/s", bps);
     }
+}
+
+static uint64_t task_remaining_bytes(const task_info_t* t)
+{
+    uint64_t total = t->package_size > 0 ? t->package_size : t->length_total;
+    if (total <= t->transferred_total) {
+        return 0;
+    }
+    return total - t->transferred_total;
+}
+
+static bool task_is_active_state(task_state_t st)
+{
+    return st == TASK_STATE_RUNNING || st == TASK_STATE_REGISTERED ||
+           st == TASK_STATE_PREPARING || st == TASK_STATE_PENDING;
+}
+
+static bool task_is_terminal_state(task_state_t st)
+{
+    return st == TASK_STATE_COMPLETED || st == TASK_STATE_ALREADY_INSTALLED ||
+           st == TASK_STATE_FAILED || st == TASK_STATE_STOPPED;
+}
+
+static bool task_matches_filter(const task_info_t* t, int filter)
+{
+    switch (filter) {
+        case FILTER_ACTIVE:
+            return task_is_active_state(t->state) || t->state == TASK_STATE_PAUSED;
+        case FILTER_FINISHED:
+            return task_is_terminal_state(t->state);
+        case FILTER_ALL:
+        default:
+            return true;
+    }
+}
+
+static const char* filter_name(int filter)
+{
+    switch (filter) {
+        case FILTER_ACTIVE:   return "ACTIVE";
+        case FILTER_FINISHED: return "FINISHED";
+        case FILTER_ALL:
+        default:              return "ALL";
+    }
+}
+
+static const char* friendly_type(const task_info_t* t)
+{
+    if (t->is_patch || strcmp(t->content_type, "PS4DP") == 0) {
+        return "Patch";
+    }
+    if (strcmp(t->content_type, "PS4AC") == 0 ||
+        strcmp(t->content_type, "PS4AL") == 0) {
+        return "DLC";
+    }
+    if (strcmp(t->content_type, "PS4GD") == 0) {
+        return "Game";
+    }
+    if (t->content_type[0] != '\0') {
+        return "App";
+    }
+    return "-";
+}
+
+static void parse_source_host(const char* url, char* out, size_t outsz)
+{
+    const char* p;
+    const char* end;
+    const char* at;
+    size_t len;
+
+    if (!out || outsz == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (!url || !url[0]) {
+        snprintf(out, outsz, "-");
+        return;
+    }
+    p = strstr(url, "://");
+    p = p ? (p + 3) : url;
+    end = strpbrk(p, "/?#");
+    if (!end) {
+        end = p + strlen(p);
+    }
+    at = memchr(p, '@', (size_t)(end - p));
+    if (at) {
+        p = at + 1;
+    }
+    len = (size_t)(end - p);
+    if (len == 0) {
+        snprintf(out, outsz, "-");
+        return;
+    }
+    if (len >= outsz) {
+        len = outsz - 1;
+    }
+    memcpy(out, p, len);
+    out[len] = '\0';
 }
 
 /* Job list snapshot */
@@ -255,6 +400,19 @@ static bool ui_collect_cb(const task_info_t* t, void* arg)
         jobs->items[jobs->count++] = *t;
     }
     return true;
+}
+
+static int collect_filtered(const struct ui_jobs* all, int* indices, int max_indices)
+{
+    int count = 0;
+    int i;
+
+    for (i = 0; i < all->count && count < max_indices; ++i) {
+        if (task_matches_filter(&all->items[i], s_filter)) {
+            indices[count++] = i;
+        }
+    }
+    return count;
 }
 
 /* Pkg icon cache + info helpers */
@@ -482,18 +640,34 @@ static void draw_status(SDL_Renderer* r, const struct ui_jobs* jobs)
 {
     char ip[16];
     char free_str[32];
-    char right_buf[64];
+    char total_str[32];
+    char stor_buf[96];
+    char counts_buf[48];
+    char dl_buf[48];
     uint64_t free_b = 0;
+    uint64_t total_b = 0;
+    uint64_t queued_rem = 0;
+    double total_speed = 0.0;
+    bool has_free = false;
+    bool has_total = false;
+    bool space_warn = false;
     int y = UI_HEADER_H;
     int text_y = y + (UI_STATUS_H - font_height(UI_SCALE)) / 2;
+    int sm_y = y + (UI_STATUS_H - font_height(UI_SCALE_SM)) / 2;
     int active = 0;
+    int rx = UI_W - UI_MARGIN;
     int i;
 
     for (i = 0; i < jobs->count; ++i) {
-        task_state_t st = jobs->items[i].state;
-        if (st == TASK_STATE_RUNNING || st == TASK_STATE_REGISTERED ||
-            st == TASK_STATE_PREPARING || st == TASK_STATE_PENDING) {
+        const task_info_t* t = &jobs->items[i];
+        if (task_is_active_state(t->state)) {
             ++active;
+            if (t->speed_bps > 0.0) {
+                total_speed += t->speed_bps;
+            }
+        }
+        if (!task_is_terminal_state(t->state)) {
+            queued_rem += task_remaining_bytes(t);
         }
     }
 
@@ -519,16 +693,39 @@ static void draw_status(SDL_Renderer* r, const struct ui_jobs* jobs)
                   "OFFLINE - waiting for network link...");
     }
 
-    if (storage_get_free(&free_b)) {
+    has_free = storage_get_free(&free_b);
+    has_total = storage_get_total(&total_b) && total_b > 0;
+    if (has_free) {
         util_format_size(free_b, free_str, sizeof(free_str));
+        if (queued_rem > free_b) {
+            space_warn = true;
+        }
     } else {
         snprintf(free_str, sizeof(free_str), "n/a");
     }
+    if (has_total) {
+        util_format_size(total_b, total_str, sizeof(total_str));
+    } else {
+        snprintf(total_str, sizeof(total_str), "n/a");
+    }
 
-    snprintf(right_buf, sizeof(right_buf), "FREE %s   ACTIVE %d   JOBS %d",
-             free_str, active, jobs->count);
-    font_draw(r, UI_W - UI_MARGIN - (int)strlen(right_buf) * font_advance(UI_SCALE),
-              text_y, UI_SCALE, TXT_DIM, right_buf);
+    snprintf(counts_buf, sizeof(counts_buf), "ACTIVE %d   JOBS %d", active, jobs->count);
+    rx -= (int)strlen(counts_buf) * font_advance(UI_SCALE_SM);
+    font_draw(r, rx, sm_y, UI_SCALE_SM, TXT_DIM, counts_buf);
+    rx -= 3 * font_advance(UI_SCALE_SM);
+
+    snprintf(stor_buf, sizeof(stor_buf), "FREE %s / %s", free_str, total_str);
+    rx -= (int)strlen(stor_buf) * font_advance(UI_SCALE_SM);
+    font_draw(r, rx, sm_y, UI_SCALE_SM, space_warn ? TXT_RED : TXT_DIM, stor_buf);
+
+    if (total_speed > 0.0) {
+        char spd[32];
+        format_speed(total_speed, spd, sizeof(spd));
+        snprintf(dl_buf, sizeof(dl_buf), "DL %s", spd);
+        rx -= 3 * font_advance(UI_SCALE_SM) +
+              (int)strlen(dl_buf) * font_advance(UI_SCALE_SM);
+        font_draw(r, rx, sm_y, UI_SCALE_SM, TXT_ACCENT, dl_buf);
+    }
 }
 
 static int draw_card(SDL_Renderer* r, const task_info_t* t, int y, bool selected,
@@ -537,10 +734,17 @@ static int draw_card(SDL_Renderer* r, const task_info_t* t, int y, bool selected
     char title[256];
     char line[256];
     char size_str[48];
+    char rem_str[48];
     char speed_str[48];
     char eta_str[16];
     char pct_str[16];
     char ver_str[24];
+    char piece_str[48];
+    char fw_str[32];
+    char host_str[96];
+    char host_meta[104];
+    const char* ftype = friendly_type(t);
+    uint64_t rem_b = task_remaining_bytes(t);
     uint32_t state_col = state_text_color(t->state);
     int sr, sg, sb;
     int x = UI_MARGIN;
@@ -555,6 +759,9 @@ static int draw_card(SDL_Renderer* r, const task_info_t* t, int y, bool selected
     int icon_h = 0;
 
     color_to_rgb(state_col, &sr, &sg, &sb);
+    util_format_size(t->package_size, size_str, sizeof(size_str));
+    util_format_size(rem_b, rem_str, sizeof(rem_str));
+    parse_source_host(t->url, host_str, sizeof(host_str));
 
     if (selected) {
         fill_rect(r, x, y, w, UI_CARD_H, COL_PANEL2);
@@ -575,18 +782,47 @@ static int draw_card(SDL_Renderer* r, const task_info_t* t, int y, bool selected
     font_fit(title, sizeof(title), main_w, UI_SCALE);
     font_draw(r, tx, y + 16, UI_SCALE, TXT_TEXT, title);
 
-    /* Metadata line: job #, content id, version, patch, size. */
-    util_format_size(t->package_size, size_str, sizeof(size_str));
+    /* Metadata line: job #, content id, friendly type, version, size, piece, fw, host. */
     if (t->app_ver[0]) {
         snprintf(ver_str, sizeof(ver_str), "  v%s", t->app_ver);
     } else {
         ver_str[0] = '\0';
     }
-    snprintf(line, sizeof(line), "Job #%d   %s%s%s   %s",
+    if (t->piece_count > 1) {
+        uint32_t ptot = (t->num_total > 0) ? t->num_total : t->piece_count;
+        uint32_t pidx = (t->state == TASK_STATE_COMPLETED) ? ptot : (t->num_index + 1);
+        if (pidx > ptot) {
+            pidx = ptot;
+        }
+        if (t->length > 0 && !task_is_terminal_state(t->state)) {
+            int ppct = (int)((t->transferred * 100u) / t->length);
+            if (ppct > 100) {
+                ppct = 100;
+            }
+            snprintf(piece_str, sizeof(piece_str), "   Piece %u/%u (%d%%)",
+                     pidx, ptot, ppct);
+        } else {
+            snprintf(piece_str, sizeof(piece_str), "   Piece %u/%u", pidx, ptot);
+        }
+    } else {
+        piece_str[0] = '\0';
+    }
+    if (t->system_ver[0]) {
+        snprintf(fw_str, sizeof(fw_str), "   FW %s", t->system_ver);
+    } else {
+        fw_str[0] = '\0';
+    }
+    if (t->url[0] && strcmp(host_str, "-") != 0) {
+        snprintf(host_meta, sizeof(host_meta), "   %s", host_str);
+    } else {
+        host_meta[0] = '\0';
+    }
+
+    snprintf(line, sizeof(line), "Job #%d   %s   %s%s   %s%s%s%s",
              t->id,
              t->content_id[0] ? t->content_id : "-",
-             t->is_patch ? "  [PATCH]" : "",
-             ver_str, size_str);
+             ftype,
+             ver_str, size_str, piece_str, fw_str, host_meta);
     font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
     font_draw(r, tx, y + 66, UI_SCALE_SM, TXT_DIM, line);
 
@@ -602,39 +838,93 @@ static int draw_card(SDL_Renderer* r, const task_info_t* t, int y, bool selected
         fill_rect(r, tx, bar_y, fill_w, 20, sr, sg, sb, 0xFF);
     }
 
-    /* Bottom status / error line inside card. */
-    if (t->error) {
-        const char* hint = error_hint(t->error);
-        if (hint) {
-            snprintf(line, sizeof(line), "Error: %s (0x%08X)", hint, (uint32_t)t->error);
-        } else {
-            snprintf(line, sizeof(line), "Error: 0x%08X", (uint32_t)t->error);
+    /* Bottom status / phase / error line inside card. */
+    {
+        bool confirm_armed = (selected && s_confirm_stop_id == t->id &&
+                              (SDL_GetTicks() - s_confirm_stop_at) <= UI_CONFIRM_MS);
+        const char* phase = NULL;
+        char phase_buf[64];
+
+        if (!task_is_terminal_state(t->state)) {
+            if (t->local_copy_percent > 0) {
+                snprintf(phase_buf, sizeof(phase_buf), "Installing / copying (%d%%)",
+                         t->local_copy_percent);
+                phase = phase_buf;
+            } else if (t->preparing_percent > 0 && t->preparing_percent < 100) {
+                snprintf(phase_buf, sizeof(phase_buf), "Preparing pkg (%d%%)",
+                         t->preparing_percent);
+                phase = phase_buf;
+            }
         }
-        font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
-        font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_RED, line);
-    } else if (selected) {
-        if (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_REGISTERED) {
-            snprintf(line, sizeof(line), "Selected - X Pause   O Stop   TRI %s",
-                     expanded ? "Hide Details" : "Details");
-        } else if (t->state == TASK_STATE_PAUSED) {
-            snprintf(line, sizeof(line), "Selected - X Resume   O Stop   TRI %s",
-                     expanded ? "Hide Details" : "Details");
-        } else if (t->state == TASK_STATE_COMPLETED || t->state == TASK_STATE_FAILED ||
-                   t->state == TASK_STATE_STOPPED || t->state == TASK_STATE_ALREADY_INSTALLED) {
-            snprintf(line, sizeof(line), "Selected - [ ] Re-transfer   TRI %s",
-                     expanded ? "Hide Details" : "Details");
-        } else {
-            snprintf(line, sizeof(line), "Selected - preparing transfer...   TRI %s",
-                     expanded ? "Hide Details" : "Details");
+
+        if (t->error) {
+            const char* hint = error_hint(t->error);
+            if (hint) {
+                snprintf(line, sizeof(line), "Error: %s (0x%08X)",
+                         hint, (uint32_t)t->error);
+            } else {
+                snprintf(line, sizeof(line), "Error: 0x%08X", (uint32_t)t->error);
+            }
+            font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
+            font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_RED, line);
+        } else if (confirm_armed) {
+            snprintf(line, sizeof(line),
+                     "Press O again within 3s to confirm stopping this transfer");
+            font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
+            font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_YELLOW, line);
+        } else if (phase && selected) {
+            if (t->state == TASK_STATE_PAUSED) {
+                snprintf(line, sizeof(line), "%s  |  X Resume   O Stop   TRI %s",
+                         phase, expanded ? "Hide Details" : "Details");
+            } else if (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_REGISTERED) {
+                snprintf(line, sizeof(line), "%s  |  X Pause   O Stop   TRI %s",
+                         phase, expanded ? "Hide Details" : "Details");
+            } else {
+                snprintf(line, sizeof(line), "%s  |  TRI %s",
+                         phase, expanded ? "Hide Details" : "Details");
+            }
+            font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
+            font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_ACCENT, line);
+        } else if (phase) {
+            if (t->package_size > 0 || t->length_total > 0) {
+                snprintf(line, sizeof(line), "%s   (%s left)", phase, rem_str);
+            } else {
+                snprintf(line, sizeof(line), "%s", phase);
+            }
+            font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
+            font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_YELLOW, line);
+        } else if (selected) {
+            if (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_REGISTERED) {
+                snprintf(line, sizeof(line),
+                         "Selected - X Pause   O Stop   TRI %s   (%s left)",
+                         expanded ? "Hide Details" : "Details", rem_str);
+            } else if (t->state == TASK_STATE_PAUSED) {
+                snprintf(line, sizeof(line),
+                         "Selected - X Resume   O Stop   TRI %s   (%s left)",
+                         expanded ? "Hide Details" : "Details", rem_str);
+            } else if (task_is_terminal_state(t->state)) {
+                snprintf(line, sizeof(line),
+                         "Selected - [ ] Re-transfer   L2 Clear Done   TRI %s",
+                         expanded ? "Hide Details" : "Details");
+            } else {
+                snprintf(line, sizeof(line),
+                         "Selected - preparing transfer...   TRI %s",
+                         expanded ? "Hide Details" : "Details");
+            }
+            font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
+            font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_ACCENT, line);
+        } else if (t->transferred_total > 0 && (t->package_size > 0 || t->length_total > 0)) {
+            char done_str[32];
+            util_format_size(t->transferred_total, done_str, sizeof(done_str));
+            snprintf(line, sizeof(line), "%s of %s transferred (%s left)",
+                     done_str, size_str, rem_str);
+            font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
+            font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_DIM, line);
+        } else if (t->package_size > 0) {
+            snprintf(line, sizeof(line), "%s remaining", rem_str);
+            font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
+            font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_DIM, line);
         }
-        font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
-        font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_ACCENT, line);
-    } else if (t->transferred_total > 0 && t->package_size > 0) {
-        char done_str[32];
-        util_format_size(t->transferred_total, done_str, sizeof(done_str));
-        snprintf(line, sizeof(line), "%s of %s transferred", done_str, size_str);
-        font_fit(line, sizeof(line), main_w, UI_SCALE_SM);
-        font_draw(r, tx, y + 134, UI_SCALE_SM, TXT_DIM, line);
     }
 
     /* Right column: state pill + full-size percent, speed, ETA. */
@@ -672,10 +962,15 @@ static int draw_card(SDL_Renderer* r, const task_info_t* t, int y, bool selected
     {
         char val[600];
         char title_id[24];
+        char done_str[32];
+        char avg_str[32];
+        char peak_str[32];
+        char elapsed_str[32];
         int dy = y + UI_CARD_H;
         int dx = x + 24 + UI_ICON_BIG + 32;
         int dw = w - (dx - x) - 24;
         int col_w = (dw - 32) / 2;
+        int val_max = col_w - 11 * font_advance(UI_SCALE_SM) - 16;
         int x2 = dx + col_w + 32;
         int ry = dy + 20;
 
@@ -691,39 +986,86 @@ static int draw_card(SDL_Renderer* r, const task_info_t* t, int y, bool selected
                       dy + (UI_DETAIL_H - UI_ICON_BIG) / 2, UI_ICON_BIG);
 
         /* Left column. */
+        if (t->content_type[0]) {
+            snprintf(val, sizeof(val), "%s (%s)", ftype, t->content_type);
+        } else {
+            snprintf(val, sizeof(val), "%s", ftype);
+        }
+        ry = draw_kv(r, dx, ry, "TYPE      ", val, TXT_TEXT);
+
         snprintf(val, sizeof(val), "%s", t->app_ver[0] ? t->app_ver : "-");
         ry = draw_kv(r, dx, ry, "VERSION   ", val, TXT_TEXT);
+
+        snprintf(val, sizeof(val), "%s", t->system_ver[0] ? t->system_ver : "-");
+        ry = draw_kv(r, dx, ry, "REQ FW    ", val, TXT_TEXT);
+
         title_id_from_content_id(t->content_id, title_id, sizeof(title_id));
         snprintf(val, sizeof(val), "%s", title_id[0] ? title_id : "-");
         ry = draw_kv(r, dx, ry, "TITLE ID  ", val, TXT_TEXT);
+
         snprintf(val, sizeof(val), "%s", t->content_id[0] ? t->content_id : "-");
-        font_fit(val, sizeof(val), col_w - 11 * font_advance(UI_SCALE_SM) - 16,
-                 UI_SCALE_SM);
-        ry = draw_kv(r, dx, ry, "CONTENT ID", val, TXT_TEXT);
-        snprintf(val, sizeof(val), "%s%s",
-                 t->content_type[0] ? t->content_type : "-",
-                 t->is_patch ? " (patch)" : "");
-        draw_kv(r, dx, ry, "TYPE      ", val, TXT_TEXT);
+        font_fit(val, sizeof(val), val_max, UI_SCALE_SM);
+        draw_kv(r, dx, ry, "CONTENT ID", val, TXT_TEXT);
 
         /* Right column. */
         ry = dy + 20;
-        ry = draw_kv(r, x2, ry, "SIZE       ", size_str, TXT_TEXT);
-        util_format_size(t->transferred_total, val, sizeof(val));
-        ry = draw_kv(r, x2, ry, "TRANSFERRED", val, TXT_TEXT);
-        snprintf(val, sizeof(val), "%s  (ETA %s)", speed_str, eta_str);
+        util_format_size(t->transferred_total, done_str, sizeof(done_str));
+        snprintf(val, sizeof(val), "%s / %s (Left %s)",
+                 done_str, size_str, rem_str);
+        font_fit(val, sizeof(val), val_max, UI_SCALE_SM);
+        ry = draw_kv(r, x2, ry, "SIZE       ", val, TXT_TEXT);
+
+        format_speed(t->avg_speed_bps, avg_str, sizeof(avg_str));
+        format_speed(t->peak_speed_bps, peak_str, sizeof(peak_str));
+        snprintf(val, sizeof(val), "%s (Avg %s, Peak %s)",
+                 speed_str, avg_str, peak_str);
+        font_fit(val, sizeof(val), val_max, UI_SCALE_SM);
         ry = draw_kv(r, x2, ry, "SPEED      ", val, TXT_TEXT);
-        draw_kv(r, x2, ry, "STATE      ", state_name(t->state), state_col);
+
+        format_elapsed(t->elapsed_ms, t->state, elapsed_str, sizeof(elapsed_str));
+        snprintf(val, sizeof(val), "Elapsed %s  (ETA %s)", elapsed_str, eta_str);
+        font_fit(val, sizeof(val), val_max, UI_SCALE_SM);
+        ry = draw_kv(r, x2, ry, "TIME       ", val, TXT_TEXT);
+
+        if (t->piece_count > 1) {
+            uint32_t ptot = (t->num_total > 0) ? t->num_total : t->piece_count;
+            uint32_t pidx = (t->state == TASK_STATE_COMPLETED) ? ptot : (t->num_index + 1);
+            if (pidx > ptot) {
+                pidx = ptot;
+            }
+            if (t->length > 0 && !task_is_terminal_state(t->state)) {
+                char pdone[32], plen[32];
+                int ppct = (int)((t->transferred * 100u) / t->length);
+                if (ppct > 100) {
+                    ppct = 100;
+                }
+                util_format_size(t->transferred, pdone, sizeof(pdone));
+                util_format_size(t->length, plen, sizeof(plen));
+                snprintf(val, sizeof(val), "Piece %u/%u (%d%%, %s/%s)",
+                         pidx, ptot, ppct, pdone, plen);
+            } else {
+                snprintf(val, sizeof(val), "Piece %u/%u", pidx, ptot);
+            }
+        } else {
+            snprintf(val, sizeof(val), "1/1 (single PKG)");
+        }
+        font_fit(val, sizeof(val), val_max, UI_SCALE_SM);
+        ry = draw_kv(r, x2, ry, "PIECE      ", val, TXT_TEXT);
+
+        snprintf(val, sizeof(val), "%s", host_str);
+        font_fit(val, sizeof(val), val_max, UI_SCALE_SM);
+        draw_kv(r, x2, ry, "SOURCE HOST", val, TXT_TEXT);
 
         /* Source URL (full width) */
         ry = dy + UI_DETAIL_H - font_height(UI_SCALE_SM) - 20;
-        snprintf(val, sizeof(val), "%s", t->url[0] ? t->url : "-");
         if (t->piece_count > 1) {
-            char more[48];
-            snprintf(more, sizeof(more), "  (+%u more)", t->piece_count - 1);
-            strncat(val, more, sizeof(val) - strlen(val) - 1);
+            snprintf(val, sizeof(val), "%s  (+%u more)",
+                     t->url[0] ? t->url : "-", t->piece_count - 1);
+        } else {
+            snprintf(val, sizeof(val), "%s", t->url[0] ? t->url : "-");
         }
         font_fit(val, sizeof(val), dw - 11 * font_advance(UI_SCALE_SM), UI_SCALE_SM);
-        font_draw(r, dx, ry, UI_SCALE_SM, TXT_DIM, "SOURCE    ");
+        font_draw(r, dx, ry, UI_SCALE_SM, TXT_DIM, "SOURCE     ");
         font_draw(r, dx + 11 * font_advance(UI_SCALE_SM), ry, UI_SCALE_SM,
                   TXT_TEXT, val);
     }
@@ -750,9 +1092,9 @@ static void draw_empty_transfers(SDL_Renderer* r, int top_y)
     cy += step_h + 8;
 
     if (netmon_is_up() && netmon_get_ip(ip, sizeof(ip))) {
-        snprintf(addr, sizeof(addr), "http://%s:%d", ip, server_port());
-        font_draw(r, cx, cy, UI_SCALE, TXT_DIM, "PS4 Address:");
-        font_draw(r, cx + 13 * font_advance(UI_SCALE), cy, UI_SCALE,
+        snprintf(addr, sizeof(addr), "http://%s:%d/", ip, server_port());
+        font_draw(r, cx, cy, UI_SCALE, TXT_DIM, "Web UI / API:");
+        font_draw(r, cx + 14 * font_advance(UI_SCALE), cy, UI_SCALE,
                   TXT_ACCENT, addr);
     } else {
         font_draw(r, cx, cy, UI_SCALE, TXT_YELLOW,
@@ -764,10 +1106,10 @@ static void draw_empty_transfers(SDL_Renderer* r, int top_y)
     cy += 28;
 
     font_draw(r, cx, cy, UI_SCALE, TXT_DIM,
-              "1. Open a PKG sender app on your PC or phone.");
+              "1. Open the Web UI URL above or a PKG sender app.");
     cy += step_h;
     font_draw(r, cx, cy, UI_SCALE, TXT_DIM,
-              "2. Connect it to the PS4 address shown above.");
+              "2. Submit direct PKG URLs or a ref_pkg_url manifest.");
     cy += step_h;
     font_draw(r, cx, cy, UI_SCALE, TXT_DIM,
               "3. Start an install - progress will appear here.");
@@ -777,6 +1119,67 @@ static void draw_empty_transfers(SDL_Renderer* r, int top_y)
               "Tip: Press R1 to view the Activity Log or Info & Guide.");
 }
 
+static void draw_empty_filtered(SDL_Renderer* r, int top_y, int total_jobs)
+{
+    char msg[96];
+    int box_w = 1040;
+    int box_h = 260;
+    int bx = (UI_W - box_w) / 2;
+    int by = top_y + 80;
+    int cx = bx + 56;
+    int cy = by + 56;
+    int step_h = font_height(UI_SCALE) + 20;
+
+    fill_rect(r, bx, by, box_w, box_h, COL_PANEL);
+    draw_rect(r, bx, by, box_w, box_h, COL_BORDER);
+    fill_rect(r, bx, by, box_w, 4, 0x39, 0xD2, 0xC0, 0xFF);
+
+    snprintf(msg, sizeof(msg), "No %s jobs to display (%d total)",
+             filter_name(s_filter), total_jobs);
+    font_draw(r, cx, cy, UI_SCALE, TXT_TEXT, msg);
+    cy += step_h + 12;
+
+    font_draw(r, cx, cy, UI_SCALE_SM, TXT_DIM,
+              "Press R2 to cycle filter (ALL / ACTIVE / FINISHED).");
+}
+
+static void draw_filter_bar(SDL_Renderer* r, int y, int filtered_count,
+                            int total_count)
+{
+    int x = UI_MARGIN;
+    int pill_h = 34;
+    int text_y = y + (pill_h - font_height(UI_SCALE_SM)) / 2;
+    char count_buf[64];
+    int i;
+
+    x = font_draw(r, x, text_y, UI_SCALE_SM, TXT_DIM, "FILTER:");
+    x += 16;
+
+    for (i = 0; i < FILTER_COUNT; ++i) {
+        const char* name = filter_name(i);
+        int pw = (int)strlen(name) * font_advance(UI_SCALE_SM) + 24;
+        bool active = (s_filter == i);
+        if (active) {
+            fill_rect(r, x, y, pw, pill_h, COL_PANEL2);
+            draw_rect_thick(r, x, y, pw, pill_h, 2, 0x39, 0xD2, 0xC0, 0xFF);
+            font_draw(r, x + 12, text_y, UI_SCALE_SM, TXT_ACCENT, name);
+        } else {
+            fill_rect(r, x, y, pw, pill_h, COL_BG);
+            draw_rect(r, x, y, pw, pill_h, COL_BORDER);
+            font_draw(r, x + 12, text_y, UI_SCALE_SM, TXT_DIM, name);
+        }
+        x += pw + 10;
+    }
+
+    x += 8;
+    draw_btn_hint(r, x, y, COL_BTN_NEUTRAL, "R2", "Cycle");
+
+    snprintf(count_buf, sizeof(count_buf), "Showing %d of %d (%s)",
+             filtered_count, total_count, filter_name(s_filter));
+    font_draw(r, UI_W - UI_MARGIN - (int)strlen(count_buf) * font_advance(UI_SCALE_SM),
+              text_y, UI_SCALE_SM, TXT_DIM, count_buf);
+}
+
 static int job_card_height(int idx)
 {
     return UI_CARD_H + ((idx == s_selected && s_details) ? UI_DETAIL_H : 0);
@@ -784,21 +1187,34 @@ static int job_card_height(int idx)
 
 static void draw_transfers_tab(SDL_Renderer* r, const struct ui_jobs* jobs)
 {
-    int top_y = UI_HEADER_H + UI_STATUS_H + 20;
+    int indices[UI_MAX_JOBS];
+    int fcount = collect_filtered(jobs, indices, UI_MAX_JOBS);
+    int top_y = UI_HEADER_H + UI_STATUS_H + 16;
     int bottom_y = UI_H - UI_FOOTER_H - 16;
+    int cards_top = top_y;
     int y;
     int i;
     int last_drawn = -1;
 
-    if (jobs->count == 0) {
+    if (jobs->count == 0 && s_filter == FILTER_ALL) {
         s_selected = 0;
         s_scroll = 0;
         draw_empty_transfers(r, top_y);
         return;
     }
 
-    if (s_selected >= jobs->count) {
-        s_selected = jobs->count - 1;
+    draw_filter_bar(r, top_y, fcount, jobs->count);
+    cards_top = top_y + UI_FILTER_H + 8;
+
+    if (fcount == 0) {
+        s_selected = 0;
+        s_scroll = 0;
+        draw_empty_filtered(r, cards_top, jobs->count);
+        return;
+    }
+
+    if (s_selected >= fcount) {
+        s_selected = fcount - 1;
     }
     if (s_selected < 0) {
         s_selected = 0;
@@ -819,28 +1235,28 @@ static void draw_transfers_tab(SDL_Renderer* r, const struct ui_jobs* jobs)
                 sum_h += UI_CARD_GAP;
             }
         }
-        if (top_y + sum_h <= bottom_y) {
+        if (cards_top + sum_h <= bottom_y) {
             break;
         }
         ++s_scroll;
     }
 
-    y = top_y;
-    for (i = s_scroll; i < jobs->count; ++i) {
+    y = cards_top;
+    for (i = s_scroll; i < fcount; ++i) {
         int h = job_card_height(i);
         if (y + h > bottom_y) {
             break;
         }
-        draw_card(r, &jobs->items[i], y, i == s_selected,
+        draw_card(r, &jobs->items[indices[i]], y, i == s_selected,
                   i == s_selected && s_details);
         y += h + UI_CARD_GAP;
         last_drawn = i;
     }
 
-    if (s_scroll > 0 || last_drawn + 1 < jobs->count) {
+    if (s_scroll > 0 || last_drawn + 1 < fcount) {
         char nav[64];
-        snprintf(nav, sizeof(nav), "Showing %d-%d of %d",
-                 s_scroll + 1, last_drawn + 1, jobs->count);
+        snprintf(nav, sizeof(nav), "Cards %d-%d of %d",
+                 s_scroll + 1, last_drawn + 1, fcount);
         font_draw(r, UI_W - UI_MARGIN - (int)strlen(nav) * font_advance(UI_SCALE_SM),
                   bottom_y - 22, UI_SCALE_SM, TXT_DIM, nav);
     }
@@ -916,7 +1332,14 @@ static void draw_info_tab(SDL_Renderer* r, const struct ui_jobs* jobs)
     char ip[16];
     char buf[128];
     char free_str[32];
+    char total_str[32];
+    char rem_str[32];
     uint64_t free_b = 0;
+    uint64_t total_b = 0;
+    uint64_t queued_rem = 0;
+    bool has_free = false;
+    bool has_total = false;
+    bool space_warn = false;
     int top_y = UI_HEADER_H + UI_STATUS_H + 20;
     int panel_h = UI_H - UI_FOOTER_H - top_y - 20;
     int gap = 36;
@@ -929,7 +1352,11 @@ static void draw_info_tab(SDL_Renderer* r, const struct ui_jobs* jobs)
     bool net_up = netmon_is_up() && netmon_get_ip(ip, sizeof(ip));
 
     for (i = 0; i < jobs->count; ++i) {
-        switch (jobs->items[i].state) {
+        const task_info_t* t = &jobs->items[i];
+        if (!task_is_terminal_state(t->state)) {
+            queued_rem += task_remaining_bytes(t);
+        }
+        switch (t->state) {
             case TASK_STATE_RUNNING:
             case TASK_STATE_REGISTERED:
             case TASK_STATE_PREPARING:
@@ -969,25 +1396,86 @@ static void draw_info_tab(SDL_Renderer* r, const struct ui_jobs* jobs)
                  server_is_running() ? "Running" : "Stopped",
                  server_is_running() ? TXT_GREEN : TXT_YELLOW);
 
-    if (storage_get_free(&free_b)) {
+    has_free = storage_get_free(&free_b);
+    has_total = storage_get_total(&total_b) && total_b > 0;
+    if (has_free) {
         util_format_size(free_b, free_str, sizeof(free_str));
+        if (queued_rem > free_b) {
+            space_warn = true;
+        }
     } else {
         snprintf(free_str, sizeof(free_str), "n/a");
     }
-    ry = draw_kv(r, x1 + 28, ry, "FREE SPACE ", free_str, TXT_TEXT);
+    if (has_total) {
+        util_format_size(total_b, total_str, sizeof(total_str));
+    } else {
+        snprintf(total_str, sizeof(total_str), "n/a");
+    }
+    snprintf(buf, sizeof(buf), "FREE %s / %s", free_str, total_str);
+    ry = draw_kv(r, x1 + 28, ry, "STORAGE    ", buf,
+                 space_warn ? TXT_RED : TXT_TEXT);
 
-    ry += 16;
+    /* Visual storage usage bar + queued remaining warning */
+    {
+        int bar_w = col_w - 56;
+        int bar_h = 18;
+        int br = 0x39, bg = 0xD2, bb = 0xC0;
+
+        fill_rect(r, x1 + 28, ry, bar_w, bar_h, COL_TRACK);
+        draw_rect(r, x1 + 28, ry, bar_w, bar_h, COL_BORDER);
+        if (has_free && has_total && total_b > 0) {
+            uint64_t used_b = (total_b > free_b) ? (total_b - free_b) : 0;
+            int used_pct = (int)((used_b * 100u) / total_b);
+            int fill_w = (int)((uint64_t)bar_w * used_b / total_b);
+            if (fill_w > bar_w) {
+                fill_w = bar_w;
+            }
+            if (space_warn) {
+                br = 0xF8; bg = 0x51; bb = 0x49; /* TXT_RED */
+            } else if (used_pct >= 90) {
+                br = 0xD2; bg = 0x99; bb = 0x22; /* TXT_YELLOW */
+            }
+            if (fill_w > 0) {
+                fill_rect(r, x1 + 28, ry, fill_w, bar_h, br, bg, bb, 0xFF);
+            }
+        }
+        ry += bar_h + 10;
+
+        util_format_size(queued_rem, rem_str, sizeof(rem_str));
+        if (space_warn) {
+            snprintf(buf, sizeof(buf),
+                     "WARNING: Queued %s exceeds free space (%s)",
+                     rem_str, free_str);
+            font_fit(buf, sizeof(buf), bar_w, UI_SCALE_SM);
+            font_draw(r, x1 + 28, ry, UI_SCALE_SM, TXT_RED, buf);
+        } else if (has_free && has_total) {
+            uint64_t used_b = (total_b > free_b) ? (total_b - free_b) : 0;
+            int used_pct = (int)((used_b * 100u) / total_b);
+            snprintf(buf, sizeof(buf), "Used %d%%   |   Queued remaining: %s",
+                     used_pct, rem_str);
+            font_fit(buf, sizeof(buf), bar_w, UI_SCALE_SM);
+            font_draw(r, x1 + 28, ry, UI_SCALE_SM, TXT_DIM, buf);
+        } else {
+            snprintf(buf, sizeof(buf), "Queued remaining: %s", rem_str);
+            font_draw(r, x1 + 28, ry, UI_SCALE_SM, TXT_DIM, buf);
+        }
+        ry += font_height(UI_SCALE_SM) + 14;
+    }
+
     snprintf(buf, sizeof(buf), "%d total (%d active, %d paused, %d done, %d failed)",
              jobs->count, active, paused, done, failed);
     ry = draw_kv(r, x1 + 28, ry, "QUEUE      ", buf, TXT_TEXT);
 
-    ry += 28;
-    font_draw(r, x1 + 28, ry, UI_SCALE_SM, TXT_ACCENT, "API ENDPOINTS");
+    ry += 20;
+    font_draw(r, x1 + 28, ry, UI_SCALE_SM, TXT_ACCENT, "WEB UI & API ENDPOINTS");
     ry += 32;
     {
         const char* host = net_up ? ip : "<PS4-IP>";
         int port = server_port();
 
+        snprintf(buf, sizeof(buf), "WEB   http://%s:%d/", host, port);
+        font_draw(r, x1 + 28, ry, UI_SCALE_SM, TXT_ACCENT, buf);
+        ry += 30;
         snprintf(buf, sizeof(buf), "GET   http://%s:%d/api/v2/system", host, port);
         font_draw(r, x1 + 28, ry, UI_SCALE_SM, TXT_TEXT, buf);
         ry += 30;
@@ -1009,9 +1497,13 @@ static void draw_info_tab(SDL_Renderer* r, const struct ui_jobs* jobs)
     ry += 56;
     draw_btn_hint(r, x2 + 28, ry, COL_BTN_NEUTRAL, "L1/R1", "Switch between tabs");
     ry += 56;
+    draw_btn_hint(r, x2 + 28, ry, COL_BTN_NEUTRAL, "L2", "Clear finished jobs");
+    ry += 56;
+    draw_btn_hint(r, x2 + 28, ry, COL_BTN_NEUTRAL, "R2", "Cycle filter (ALL / ACTIVE / FINISHED)");
+    ry += 56;
     draw_btn_hint(r, x2 + 28, ry, COL_BTN_CROSS, "X", "Pause or resume selected transfer");
     ry += 56;
-    draw_btn_hint(r, x2 + 28, ry, COL_BTN_CIRCLE, "O", "Stop an active or paused transfer");
+    draw_btn_hint(r, x2 + 28, ry, COL_BTN_CIRCLE, "O", "Stop transfer (press twice to confirm)");
     ry += 56;
     draw_btn_hint(r, x2 + 28, ry, COL_BTN_SQUARE, "[ ]", "Re-transfer finished or failed job");
     ry += 56;
@@ -1053,21 +1545,30 @@ static void draw_footer(SDL_Renderer* r, const struct ui_jobs* jobs)
     fill_rect(r, 0, y, UI_W, UI_FOOTER_H, COL_PANEL);
     fill_rect(r, 0, y, UI_W, 2, COL_BORDER);
 
-    if (s_tab == TAB_TRANSFERS && jobs->count > 0 && s_selected < jobs->count) {
-        const task_info_t* t = &jobs->items[s_selected];
-        x = draw_btn_hint(r, x, hy, COL_BTN_NEUTRAL, "D-PAD", "Select");
-        if (t->state == TASK_STATE_PAUSED) {
-            x = draw_btn_hint(r, x, hy, COL_BTN_CROSS, "X", "Resume");
-            x = draw_btn_hint(r, x, hy, COL_BTN_CIRCLE, "O", "Stop");
-        } else if (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_REGISTERED) {
-            x = draw_btn_hint(r, x, hy, COL_BTN_CROSS, "X", "Pause");
-            x = draw_btn_hint(r, x, hy, COL_BTN_CIRCLE, "O", "Stop");
-        } else if (t->state == TASK_STATE_COMPLETED || t->state == TASK_STATE_FAILED ||
-                   t->state == TASK_STATE_STOPPED || t->state == TASK_STATE_ALREADY_INSTALLED) {
-            x = draw_btn_hint(r, x, hy, COL_BTN_SQUARE, "[ ]", "Re-transfer");
+    if (s_tab == TAB_TRANSFERS) {
+        int indices[UI_MAX_JOBS];
+        int fcount = collect_filtered(jobs, indices, UI_MAX_JOBS);
+        if (fcount > 0 && s_selected >= 0 && s_selected < fcount) {
+            const task_info_t* t = &jobs->items[indices[s_selected]];
+            bool confirm_armed = (s_confirm_stop_id == t->id &&
+                                  (SDL_GetTicks() - s_confirm_stop_at) <= UI_CONFIRM_MS);
+            x = draw_btn_hint(r, x, hy, COL_BTN_NEUTRAL, "D-PAD", "Select");
+            if (t->state == TASK_STATE_PAUSED) {
+                x = draw_btn_hint(r, x, hy, COL_BTN_CROSS, "X", "Resume");
+                x = draw_btn_hint(r, x, hy, COL_BTN_CIRCLE, "O",
+                                  confirm_armed ? "Confirm Stop" : "Stop");
+            } else if (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_REGISTERED) {
+                x = draw_btn_hint(r, x, hy, COL_BTN_CROSS, "X", "Pause");
+                x = draw_btn_hint(r, x, hy, COL_BTN_CIRCLE, "O",
+                                  confirm_armed ? "Confirm Stop" : "Stop");
+            } else if (task_is_terminal_state(t->state)) {
+                x = draw_btn_hint(r, x, hy, COL_BTN_SQUARE, "[ ]", "Re-transfer");
+            }
+            x = draw_btn_hint(r, x, hy, COL_BTN_TRIANGLE, "TRI",
+                              s_details ? "Hide Details" : "Details");
         }
-        x = draw_btn_hint(r, x, hy, COL_BTN_TRIANGLE, "TRI",
-                          s_details ? "Hide Details" : "Details");
+        x = draw_btn_hint(r, x, hy, COL_BTN_NEUTRAL, "L2", "Clear Done");
+        x = draw_btn_hint(r, x, hy, COL_BTN_NEUTRAL, "R2", "Filter");
     } else if (s_tab == TAB_LOG) {
         x = draw_btn_hint(r, x, hy, COL_BTN_NEUTRAL, "D-PAD", "Scroll");
     }
@@ -1112,10 +1613,13 @@ static void* retry_thread(void* arg)
 static const task_info_t* selected_snapshot(void)
 {
     const struct ui_jobs* jobs = ui_snapshot();
-    if (s_selected < 0 || s_selected >= jobs->count) {
+    int indices[UI_MAX_JOBS];
+    int fcount = collect_filtered(jobs, indices, UI_MAX_JOBS);
+
+    if (s_selected < 0 || s_selected >= fcount) {
         return NULL;
     }
-    return &jobs->items[s_selected];
+    return &jobs->items[indices[s_selected]];
 }
 
 static void action_pause_resume(void)
@@ -1148,22 +1652,57 @@ static void action_pause_resume(void)
 static void action_stop(void)
 {
     const task_info_t* t = selected_snapshot();
+    Uint32 now = SDL_GetTicks();
     int error = 0;
 
     if (!t) {
+        s_confirm_stop_id = -1;
         return;
     }
     if (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_PAUSED ||
         t->state == TASK_STATE_REGISTERED) {
-        if (taskman_stop_task(t->id, &error)) {
-            set_toast(TXT_YELLOW, "Stopped transfer");
+        if (s_confirm_stop_id == t->id &&
+            (now - s_confirm_stop_at) <= UI_CONFIRM_MS) {
+            s_confirm_stop_id = -1;
+            if (taskman_stop_task(t->id, &error)) {
+                set_toast(TXT_YELLOW, "Stopped transfer");
+            } else {
+                LOG_WARN("ui: stop job %d failed: 0x%08X", t->id, error);
+                set_toast(TXT_RED, "Stop failed (check Activity Log)");
+            }
         } else {
-            LOG_WARN("ui: stop job %d failed: 0x%08X", t->id, error);
-            set_toast(TXT_RED, "Stop failed (check Activity Log)");
+            s_confirm_stop_id = t->id;
+            s_confirm_stop_at = now;
+            set_toast_ms(TXT_YELLOW, "Press O again to confirm stopping...",
+                         UI_CONFIRM_MS);
         }
     } else {
+        s_confirm_stop_id = -1;
         set_toast(TXT_DIM, "Stop only applies to active or paused transfers");
     }
+}
+
+static void action_clear_finished(void)
+{
+    char msg[64];
+    int cleared;
+
+    s_confirm_stop_id = -1;
+    cleared = taskman_clear_finished();
+    snprintf(msg, sizeof(msg), "Cleared %d finished job(s)", cleared);
+    set_toast(cleared > 0 ? TXT_ACCENT : TXT_DIM, msg);
+}
+
+static void action_cycle_filter(void)
+{
+    char msg[48];
+
+    s_confirm_stop_id = -1;
+    s_filter = (s_filter + 1) % FILTER_COUNT;
+    s_selected = 0;
+    s_scroll = 0;
+    snprintf(msg, sizeof(msg), "Filter: %s", filter_name(s_filter));
+    set_toast(TXT_ACCENT, msg);
 }
 
 static void action_retry(void)
@@ -1219,22 +1758,33 @@ void ui_handle_button(int button)
 
     switch (button) {
         case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
+            s_confirm_stop_id = -1;
             s_tab = (s_tab + TAB_COUNT - 1) % TAB_COUNT;
             break;
         case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+            s_confirm_stop_id = -1;
             s_tab = (s_tab + 1) % TAB_COUNT;
             break;
+        case SDL_CONTROLLER_BUTTON_BACK:
+            action_clear_finished();
+            break;
+        case SDL_CONTROLLER_BUTTON_GUIDE:
+            action_cycle_filter();
+            break;
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+            s_confirm_stop_id = -1;
             if (s_tab > 0) {
                 --s_tab;
             }
             break;
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+            s_confirm_stop_id = -1;
             if (s_tab < TAB_COUNT - 1) {
                 ++s_tab;
             }
             break;
         case SDL_CONTROLLER_BUTTON_DPAD_UP:
+            s_confirm_stop_id = -1;
             if (s_tab == TAB_TRANSFERS) {
                 if (s_selected > 0) {
                     --s_selected;
@@ -1248,9 +1798,11 @@ void ui_handle_button(int button)
             }
             break;
         case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+            s_confirm_stop_id = -1;
             if (s_tab == TAB_TRANSFERS) {
-                const struct ui_jobs* jobs = ui_snapshot();
-                if (s_selected + 1 < jobs->count) {
+                int indices[UI_MAX_JOBS];
+                int fcount = collect_filtered(ui_snapshot(), indices, UI_MAX_JOBS);
+                if (s_selected + 1 < fcount) {
                     ++s_selected;
                 }
             } else if (s_tab == TAB_LOG) {
@@ -1260,6 +1812,7 @@ void ui_handle_button(int button)
             }
             break;
         case SDL_CONTROLLER_BUTTON_A:
+            s_confirm_stop_id = -1;
             if (s_tab == TAB_TRANSFERS) {
                 action_pause_resume();
             }
@@ -1270,11 +1823,13 @@ void ui_handle_button(int button)
             }
             break;
         case SDL_CONTROLLER_BUTTON_X:
+            s_confirm_stop_id = -1;
             if (s_tab == TAB_TRANSFERS) {
                 action_retry();
             }
             break;
         case SDL_CONTROLLER_BUTTON_Y:
+            s_confirm_stop_id = -1;
             if (s_tab == TAB_TRANSFERS) {
                 s_details = !s_details;
             }
