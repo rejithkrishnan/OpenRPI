@@ -7,10 +7,10 @@
 #include "log.h"
 #include "util.h"
 
+#include <orbis/libkernel.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #define TASKMAN_MAX_TASKS   32
@@ -25,6 +25,8 @@ struct taskman_slot {
     bool last_progress_ok;
     uint64_t active_start_ms;
     uint64_t active_accum_ms;
+    uint64_t session_base_bytes;
+    bool session_base_set;
 };
 
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -44,9 +46,9 @@ static void bump_generation(void)
 
 static uint64_t now_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+    /* OpenOrbis musl defines CLOCK_MONOTONIC=1, which is FreeBSD CLOCK_VIRTUAL
+     * (CPU time only). sceKernelGetProcessTime() gives true monotonic us. */
+    return sceKernelGetProcessTime() / 1000u;
 }
 
 static bool is_terminal_state(task_state_t state)
@@ -81,11 +83,14 @@ static void slot_flush_active_time(struct taskman_slot* slot, uint64_t now,
     slot->info.elapsed_ms = slot->active_accum_ms;
 }
 
-static void slot_update_avg_speed(task_info_t* t)
+static void slot_update_avg_speed(struct taskman_slot* slot)
 {
-    if (t->elapsed_ms >= 500) {
-        t->avg_speed_bps = (double)t->transferred_total /
-                           ((double)t->elapsed_ms / 1000.0);
+    task_info_t* t = &slot->info;
+
+    if (t->elapsed_ms >= 500 && slot->session_base_set &&
+        t->transferred_total >= slot->session_base_bytes) {
+        uint64_t delta = t->transferred_total - slot->session_base_bytes;
+        t->avg_speed_bps = (double)delta / ((double)t->elapsed_ms / 1000.0);
     }
 }
 
@@ -95,6 +100,11 @@ static void slot_refresh_derived(struct taskman_slot* slot)
     uint64_t now = now_ms();
 
     slot_flush_active_time(slot, now, is_active_state(t->state));
+
+    if (!slot->session_base_set) {
+        slot->session_base_bytes = t->transferred_total;
+        slot->session_base_set = true;
+    }
 
     if (t->length_total > 0) {
         uint64_t pct = t->transferred_total * 100u / t->length_total;
@@ -115,7 +125,7 @@ static void slot_refresh_derived(struct taskman_slot* slot)
             }
         }
     }
-    slot_update_avg_speed(t);
+    slot_update_avg_speed(slot);
     slot->last_poll_transferred = t->transferred_total;
     slot->last_poll_tick_ms = now;
 }
@@ -161,7 +171,7 @@ static bool apply_poll_result(struct taskman_slot* slot, bool ok,
             (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_REGISTERED ||
              t->state == TASK_STATE_PAUSED)) {
             slot_flush_active_time(slot, now_ms(), false);
-            slot_update_avg_speed(t);
+            slot_update_avg_speed(slot);
             if (t->length_total > 0 && t->transferred_total >= t->length_total) {
                 t->state = TASK_STATE_COMPLETED;
                 task_cleanup_files(t);
@@ -205,7 +215,7 @@ static bool apply_poll_result(struct taskman_slot* slot, bool ok,
         if (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_PAUSED ||
             t->state == TASK_STATE_REGISTERED) {
             slot_flush_active_time(slot, now_ms(), false);
-            slot_update_avg_speed(t);
+            slot_update_avg_speed(slot);
             t->state = TASK_STATE_FAILED;
             t->error = progress->errorResult;
             task_cleanup_files(t);
@@ -495,7 +505,7 @@ bool taskman_set_state(int id, task_state_t state, int error)
         slot->info.error = error;
         slot_flush_active_time(slot, now_ms(), is_active_state(state));
         if (is_terminal_state(state)) {
-            slot_update_avg_speed(&slot->info);
+            slot_update_avg_speed(slot);
         }
         bump_generation();
         ok = true;
@@ -605,7 +615,7 @@ bool taskman_pause(int id, int* error)
         if (slot && slot->info.bgft_task_id == bgft_id) {
             slot->info.state = TASK_STATE_PAUSED;
             slot_flush_active_time(slot, now_ms(), false);
-            slot_update_avg_speed(&slot->info);
+            slot_update_avg_speed(slot);
             bump_generation();
         }
         pthread_mutex_unlock(&s_lock);
@@ -675,7 +685,7 @@ bool taskman_stop_task(int id, int* error)
         if (slot && slot->info.bgft_task_id == bgft_id) {
             slot->info.state = TASK_STATE_STOPPED;
             slot_flush_active_time(slot, now_ms(), false);
-            slot_update_avg_speed(&slot->info);
+            slot_update_avg_speed(slot);
             task_cleanup_files(&slot->info);
             bump_generation();
         }

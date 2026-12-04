@@ -6,11 +6,13 @@
 #include "storage.h"
 #include "log.h"
 
+#include <errno.h>
+#include <orbis/libkernel.h>
 #include <pthread.h>
 #include <sys/statfs.h>
-#include <time.h>
 
 #define STORAGE_MOUNT "/data"
+#define STORAGE_FALLBACK_MOUNT "/user"
 
 /* The dashboard reads the free space every frame; statfs is a filesystem
  * round-trip, so the result is cached for five seconds instead.
@@ -19,6 +21,7 @@
 #define STORAGE_CACHE_S 5.0
 
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool s_checked = false;
 static bool s_valid = false;
 static uint64_t s_free_cached = 0;
 static uint64_t s_total_cached = 0;
@@ -26,29 +29,36 @@ static double s_cached_at = 0.0;
 
 static double mono_sec(void)
 {
-    struct timespec ts;
-
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+    return (double)sceKernelGetProcessTime() / 1000000.0;
 }
 
 static bool refresh_locked(void)
 {
     struct statfs st;
     double now = mono_sec();
+    int ret;
 
-    if (s_valid && now - s_cached_at < STORAGE_CACHE_S) {
-        return true;
+    if (s_checked && now - s_cached_at < STORAGE_CACHE_S) {
+        return s_valid;
     }
-    if (statfs(STORAGE_MOUNT, &st) != 0) {
-        LOG_WARN("statfs(" STORAGE_MOUNT ") failed");
+    s_checked = true;
+    s_cached_at = now;
+
+    ret = statfs(STORAGE_MOUNT, &st);
+    if (ret < 0 || st.f_bsize == 0) {
+        ret = statfs(STORAGE_FALLBACK_MOUNT, &st);
+    }
+    if (ret < 0 || st.f_bsize == 0) {
+        if (s_valid || s_free_cached == 0) {
+            LOG_WARN("statfs failed: ret=%d errno=%d", ret, errno);
+        }
+        s_valid = false;
         return false;
     }
     s_free_cached = (st.f_bavail > 0)
                     ? (uint64_t)st.f_bavail * (uint64_t)st.f_bsize
                     : 0;
     s_total_cached = (uint64_t)st.f_blocks * (uint64_t)st.f_bsize;
-    s_cached_at = now;
     s_valid = true;
     return true;
 }

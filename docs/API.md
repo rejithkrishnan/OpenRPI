@@ -145,7 +145,7 @@ Zero external assets are required so it works offline on a local network.
   "status": "success",
   "data": {
     "name": "OpenRPI",
-    "version": "0.0.12",
+    "version": "0.0.13",
     "title_id": "ORPI00001",
     "ip": "192.168.1.20",
     "port": 12800,

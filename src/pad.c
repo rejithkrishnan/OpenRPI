@@ -21,9 +21,9 @@
 #include <orbis/_types/pad.h>
 #include <orbis/Sysmodule.h>
 #include <orbis/_types/sysmodule.h>
+#include <orbis/libkernel.h>
 
 #include <string.h>
-#include <time.h>
 
 /* Left-stick synthesis thresholds around the resting position (0x78). */
 #define STICK_CENTER   0x78
@@ -53,12 +53,7 @@ static struct dir_repeat s_dir_repeat[4];
 
 static uint64_t mono_ms(void)
 {
-    struct timespec ts;
-
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0;
-    }
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    return sceKernelGetProcessTime() / 1000u;
 }
 
 bool pad_init(int user_id)

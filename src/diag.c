@@ -11,6 +11,7 @@
 #include "version.h"
 
 #include <fcntl.h>
+#include <orbis/libkernel.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -30,10 +31,7 @@ static int s_crash_fd = -1;
 
 static double mono_sec(void)
 {
-    struct timespec ts;
-
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+    return (double)sceKernelGetProcessTime() / 1000000.0;
 }
 
 static double uptime_locked(void)
