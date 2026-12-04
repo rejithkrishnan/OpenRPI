@@ -312,6 +312,18 @@ static bool install_pieces(const char* const* urls, size_t url_count, bool is_re
                 app_ver[0] = '\0'; /* absent on some pkgs: shown as "-" */
             }
         }
+        /* Minimum required PS4 firmware encoded as BCD bytes (e.g. 0x09000000 -> "9.00"). */
+        {
+            uint32_t sysver = 0;
+            if (sfo_get_u32(sfo_buf, sfo_size, "SYSTEM_VER", &sysver) &&
+                (sysver >> 16) != 0) {
+                char sysver_str[TASK_SYSTEM_VER_MAX];
+                unsigned int major = (sysver >> 24) & 0xFFu;
+                unsigned int minor = (sysver >> 16) & 0xFFu;
+                snprintf(sysver_str, sizeof(sysver_str), "%x.%02x", major, minor);
+                taskman_set_system_ver(job_id, sysver_str);
+            }
+        }
         if (icon_buf && icon_size > 0) {
             if (!write_all_bytes(icon_path, icon_buf, icon_size)) {
                 INSTALL_FAIL("unable to write icon0.png for '%s'", urls[0]);

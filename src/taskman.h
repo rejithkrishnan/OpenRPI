@@ -32,6 +32,7 @@ typedef enum task_state {
 #define TASK_URL_MAX     2048  /* long signed URLs (S3/Azure) must fit */
 #define TASK_CONTENT_ID_MAX 40
 #define TASK_APP_VER_MAX 16
+#define TASK_SYSTEM_VER_MAX 16
 #define TASK_CONTENT_TYPE_MAX 8
 
 typedef struct task_info {
@@ -44,6 +45,7 @@ typedef struct task_info {
     char content_id[TASK_CONTENT_ID_MAX];
     char title[TASK_TITLE_MAX];
     char app_ver[TASK_APP_VER_MAX];      /* SFO APP_VER, e.g. "01.02" */
+    char system_ver[TASK_SYSTEM_VER_MAX]; /* SFO SYSTEM_VER, e.g. "9.00" */
     char content_type[TASK_CONTENT_TYPE_MAX]; /* "PS4GD", "PS4AC", ... */
     uint32_t piece_count;               /* pkg split piece count (>= 1) */
     uint64_t package_size;
@@ -66,6 +68,9 @@ typedef struct task_info {
     int32_t local_copy_percent;
     /* Derived. */
     double speed_bps;                  /* bytes/second (EMA) */
+    double avg_speed_bps;              /* overall average bytes/second */
+    double peak_speed_bps;             /* peak observed speed_bps */
+    uint64_t elapsed_ms;               /* active transfer time in ms */
     int percent;                       /* 0..100 over transferred_total */
 } task_info_t;
 
@@ -91,6 +96,7 @@ void taskman_foreach(taskman_visit_t cb, void* arg);
 
 /* State transitions used by the installer and the API layer. */
 bool taskman_set_state(int id, task_state_t state, int error);
+bool taskman_set_system_ver(int id, const char* system_ver);
 bool taskman_set_registered(int id, int bgft_task_id, const char* content_id,
                             const char* title, uint64_t package_size,
                             bool is_patch, bool has_icon,
@@ -108,3 +114,7 @@ void taskman_on_event(taskman_event_t cb, void* arg);
 bool taskman_pause(int id, int* error);
 bool taskman_resume(int id, int* error);
 bool taskman_stop_task(int id, int* error);
+
+/* Frees finished slots (COMPLETED, ALREADY_INSTALLED, FAILED, STOPPED)
+ * and returns the number of cleared tasks. */
+int taskman_clear_finished(void);

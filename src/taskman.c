@@ -23,6 +23,8 @@ struct taskman_slot {
     uint64_t last_poll_transferred;
     uint64_t last_poll_tick_ms;
     bool last_progress_ok;
+    uint64_t active_start_ms;
+    uint64_t active_accum_ms;
 };
 
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -60,10 +62,39 @@ static bool is_terminal_state(task_state_t state)
     }
 }
 
+static bool is_active_state(task_state_t state)
+{
+    return state == TASK_STATE_REGISTERED || state == TASK_STATE_RUNNING;
+}
+
+static void slot_flush_active_time(struct taskman_slot* slot, uint64_t now,
+                                   bool keep_running)
+{
+    if (slot->active_start_ms > 0) {
+        if (now > slot->active_start_ms) {
+            slot->active_accum_ms += now - slot->active_start_ms;
+        }
+        slot->active_start_ms = keep_running ? now : 0;
+    } else if (keep_running) {
+        slot->active_start_ms = now;
+    }
+    slot->info.elapsed_ms = slot->active_accum_ms;
+}
+
+static void slot_update_avg_speed(task_info_t* t)
+{
+    if (t->elapsed_ms >= 500) {
+        t->avg_speed_bps = (double)t->transferred_total /
+                           ((double)t->elapsed_ms / 1000.0);
+    }
+}
+
 static void slot_refresh_derived(struct taskman_slot* slot)
 {
     task_info_t* t = &slot->info;
     uint64_t now = now_ms();
+
+    slot_flush_active_time(slot, now, is_active_state(t->state));
 
     if (t->length_total > 0) {
         uint64_t pct = t->transferred_total * 100u / t->length_total;
@@ -79,8 +110,12 @@ static void slot_refresh_derived(struct taskman_slot* slot)
                           1000.0 / (double)dt;
             /* Exponential moving average to smooth jitter. */
             t->speed_bps = (t->speed_bps <= 0.0) ? inst : (t->speed_bps * 0.5 + inst * 0.5);
+            if (t->speed_bps > t->peak_speed_bps) {
+                t->peak_speed_bps = t->speed_bps;
+            }
         }
     }
+    slot_update_avg_speed(t);
     slot->last_poll_transferred = t->transferred_total;
     slot->last_poll_tick_ms = now;
 }
@@ -125,6 +160,8 @@ static bool apply_poll_result(struct taskman_slot* slot, bool ok,
         if (slot->last_progress_ok &&
             (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_REGISTERED ||
              t->state == TASK_STATE_PAUSED)) {
+            slot_flush_active_time(slot, now_ms(), false);
+            slot_update_avg_speed(t);
             if (t->length_total > 0 && t->transferred_total >= t->length_total) {
                 t->state = TASK_STATE_COMPLETED;
                 task_cleanup_files(t);
@@ -167,6 +204,8 @@ static bool apply_poll_result(struct taskman_slot* slot, bool ok,
     if (progress->errorResult != 0) {
         if (t->state == TASK_STATE_RUNNING || t->state == TASK_STATE_PAUSED ||
             t->state == TASK_STATE_REGISTERED) {
+            slot_flush_active_time(slot, now_ms(), false);
+            slot_update_avg_speed(t);
             t->state = TASK_STATE_FAILED;
             t->error = progress->errorResult;
             task_cleanup_files(t);
@@ -185,7 +224,13 @@ static bool apply_poll_result(struct taskman_slot* slot, bool ok,
         }
     }
 
-    slot_refresh_derived(slot);
+    {
+        uint64_t prev_elapsed = t->elapsed_ms;
+        slot_refresh_derived(slot);
+        if (t->elapsed_ms != prev_elapsed) {
+            changed = true;
+        }
+    }
     return changed;
 }
 
@@ -448,6 +493,31 @@ bool taskman_set_state(int id, task_state_t state, int error)
     if (slot) {
         slot->info.state = state;
         slot->info.error = error;
+        slot_flush_active_time(slot, now_ms(), is_active_state(state));
+        if (is_terminal_state(state)) {
+            slot_update_avg_speed(&slot->info);
+        }
+        bump_generation();
+        ok = true;
+    }
+    pthread_mutex_unlock(&s_lock);
+    return ok;
+}
+
+bool taskman_set_system_ver(int id, const char* system_ver)
+{
+    struct taskman_slot* slot;
+    bool ok = false;
+
+    pthread_mutex_lock(&s_lock);
+    slot = find_slot(id);
+    if (slot) {
+        if (system_ver) {
+            snprintf(slot->info.system_ver, sizeof(slot->info.system_ver),
+                     "%s", system_ver);
+        } else {
+            slot->info.system_ver[0] = '\0';
+        }
         bump_generation();
         ok = true;
     }
@@ -471,6 +541,8 @@ bool taskman_set_registered(int id, int bgft_task_id, const char* content_id,
         slot->info.bgft_task_id = bgft_task_id;
         slot->info.state = (bgft_task_id == -1) ? TASK_STATE_ALREADY_INSTALLED
                                                 : TASK_STATE_REGISTERED;
+        slot_flush_active_time(slot, now_ms(),
+                               is_active_state(slot->info.state));
         if (content_id) {
             snprintf(slot->info.content_id, sizeof(slot->info.content_id), "%s", content_id);
         }
@@ -532,6 +604,8 @@ bool taskman_pause(int id, int* error)
         slot = find_slot(id);
         if (slot && slot->info.bgft_task_id == bgft_id) {
             slot->info.state = TASK_STATE_PAUSED;
+            slot_flush_active_time(slot, now_ms(), false);
+            slot_update_avg_speed(&slot->info);
             bump_generation();
         }
         pthread_mutex_unlock(&s_lock);
@@ -563,7 +637,11 @@ bool taskman_resume(int id, int* error)
         pthread_mutex_lock(&s_lock);
         slot = find_slot(id);
         if (slot && slot->info.bgft_task_id == bgft_id) {
+            uint64_t now = now_ms();
             slot->info.state = TASK_STATE_RUNNING;
+            slot_flush_active_time(slot, now, true);
+            slot->last_poll_tick_ms = now;
+            slot->last_poll_transferred = slot->info.transferred_total;
             bump_generation();
         }
         pthread_mutex_unlock(&s_lock);
@@ -596,6 +674,8 @@ bool taskman_stop_task(int id, int* error)
         slot = find_slot(id);
         if (slot && slot->info.bgft_task_id == bgft_id) {
             slot->info.state = TASK_STATE_STOPPED;
+            slot_flush_active_time(slot, now_ms(), false);
+            slot_update_avg_speed(&slot->info);
             task_cleanup_files(&slot->info);
             bump_generation();
         }
@@ -603,4 +683,24 @@ bool taskman_stop_task(int id, int* error)
         ok = true;
     }
     return ok;
+}
+
+int taskman_clear_finished(void)
+{
+    int i;
+    int cleared = 0;
+
+    pthread_mutex_lock(&s_lock);
+    for (i = 0; i < TASKMAN_MAX_TASKS; ++i) {
+        if (s_slots[i].used && is_terminal_state(s_slots[i].info.state)) {
+            task_cleanup_files(&s_slots[i].info);
+            memset(&s_slots[i], 0, sizeof(s_slots[i]));
+            ++cleared;
+        }
+    }
+    if (cleared > 0) {
+        bump_generation();
+    }
+    pthread_mutex_unlock(&s_lock);
+    return cleared;
 }
