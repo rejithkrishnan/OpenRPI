@@ -22,19 +22,36 @@ stability/performance improvements.
 
 ## Highlights
 
+- **Embedded Web UI (`http://<PS4-IP>:12800/`)**: Open the PS4 URL in any
+  browser on your network for a responsive dashboard with live console/storage
+  status, total download bandwidth, direct single or multi-line split PKG URL
+  and `ref_pkg_url` install forms, auto-refreshing transfer cards (progress,
+  avg/peak speed, elapsed time, ETA, preparing/copying phases, piece progress,
+  required FW, error hints), Pause/Resume/2-step Stop, Clear Finished, and an
+  Activity Log viewer. API/curl clients without `Accept: text/html` continue to
+  receive JSON on `/`.
 - **3-tab PS4 dashboard (`L1` / `R1`)**:
   - **TRANSFERS**: Roomy transfer cards (`112x112` icons, status pills, solid
-    progress bars, speed, ETA), contextual PS4 button hints, action toasts,
-    and an onboarding screen showing the console's live IP address.
+    progress bars, BGFT phase status, multi-part piece progress, remaining
+    bytes, required FW, source host, live total `DL` bandwidth, `FREE / TOTAL`
+    storage strip, `R2` queue filter `ALL`/`ACTIVE`/`FINISHED`), contextual PS4
+    button hints, action toasts, and an onboarding screen showing the console's
+    live Web UI / API URL.
   - **ACTIVITY LOG**: Full-height scrollable log viewer (`D-Pad Up/Down`)
     with color-coded `ERROR`, `WARN`, and `INFO` entries.
-  - **INFO & GUIDE**: Live network/port/storage status, queue breakdown,
-    ready-to-use API URLs with the console's IP, and a controller guide.
+  - **INFO & GUIDE**: Live network/port status, visual storage usage bar with
+    queued-space warning, queue breakdown, ready-to-use Web UI and API URLs,
+    and a controller guide.
 - **Full PKG details (`Triangle`)**: Expand any transfer card to inspect its
-  version, Title ID, Content ID, type, transferred bytes, speed, ETA, source
-  URL, and human-readable error hints.
-- **Per-item controller controls**: Pause, resume, stop, or re-transfer any job
-  with immediate on-screen feedback.
+  version, required firmware (`SYSTEM_VER`), Title ID, Content ID, friendly
+  type (`Game`, `DLC`, `Patch`, `App`), transferred/remaining bytes, current/avg/peak
+  speed, active elapsed time, ETA, piece progress, source host/URL, and
+  human-readable error hints (including `0x80990015`, `0x80990004`, and
+  `0x80431064`).
+- **User-friendly controller input**: Directional hold-to-repeat (380 ms delay,
+  85 ms interval on D-pad and left stick; action/shoulder buttons stay
+  single-press), 2-step `O` stop confirmation (press twice within 3 seconds),
+  `L2` to clear finished jobs, and `R2` to cycle queue filters.
 - **Fast & stable internals**:
   - Accurate PS4 `/data` free & total storage reporting via `statfs` (fixing an
     OpenOrbis `libc` `statvfs` uninitialized-struct bug).
@@ -84,15 +101,18 @@ from the home screen.
 
 1. Launch **OpenRPI**. The dashboard shows the console's IP address, port,
    free storage, and transfer queue.
-2. From any device on the same network, send a PKG URL over HTTP.
+2. From any browser on the same network, open `http://<PS4-IP>:12800/` for the
+   built-in Web UI (or send PKG URLs via HTTP from any tool/script).
 3. Monitor and control transfers with the DualShock 4 controller:
 
 | Button | Action |
 |---|---|
-| D-pad Up / Down (or L-Stick) | Select transfer (or scroll Activity Log) |
+| D-pad Up / Down (or L-Stick) | Select transfer or scroll Activity Log (hold to repeat) |
 | L1 / R1 (or D-pad Left / Right) | Switch tabs (Transfers, Activity Log, Info & Guide) |
+| L2 | Clear finished jobs (completed, already installed, failed, stopped) |
+| R2 | Cycle transfer filter (`ALL` / `ACTIVE` / `FINISHED`) |
 | X (Cross) | Pause / resume the selected transfer |
-| O (Circle) | Stop the selected transfer |
+| O (Circle) | Stop the selected transfer (press twice within 3s to confirm) |
 | [ ] (Square) | Re-transfer a completed, failed, or stopped job |
 | ▲ (Triangle) | Expand / hide full PKG details |
 | OPTIONS | Exit |
@@ -113,10 +133,11 @@ curl -v 'http://<PS4-IP>:12800/api/install' \
 # Watch progress (speed, percent, ETA)
 curl 'http://<PS4-IP>:12800/api/v2/jobs'
 
-# Pause / resume / stop a job
+# Pause / resume / stop / clear jobs
 curl 'http://<PS4-IP>:12800/api/v2/jobs/1/pause' -X POST
 curl 'http://<PS4-IP>:12800/api/v2/jobs/1/resume' -X POST
 curl 'http://<PS4-IP>:12800/api/v2/jobs/1/stop' -X POST
+curl 'http://<PS4-IP>:12800/api/v2/jobs/clear' -X POST
 ```
 
 The full API reference (legacy and v2) lives in [docs/API.md](docs/API.md).

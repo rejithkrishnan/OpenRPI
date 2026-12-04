@@ -10,7 +10,7 @@
 
 # Package metadata.
 TITLE       := OpenRPI
-VERSION     := 0.0.11
+VERSION     := 0.0.12
 TITLE_ID    := ORPI00001
 CONTENT_ID  := IV0000-ORPI00001_00-OPENRPI000000000
 

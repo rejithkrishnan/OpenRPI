@@ -5,8 +5,11 @@ The app serves two APIs on port **12800** (configurable at build time):
 - **Legacy API** (`/api/...`): 100% compatible with the original
   [Remote Package Installer](https://github.com/flatz/ps4_remote_pkg_installer).
   Every existing tool, web frontend and script keeps working unmodified.
+- **Web UI** (`/` with `Accept: text/html`, or `/web`): embedded single-file
+  browser dashboard with live system/storage status, package install
+  forms, transfer cards, and activity logs.
 - **v2 API** (`/api/v2/...`): a cleaner interface with job management,
-  progress with derived speed/percent, storage and logs.
+  progress with derived speed/avg/peak/elapsed/percent, storage and logs.
 
 All requests are HTTP/1.1. Legacy endpoints are `POST` with JSON bodies.
 Responses are JSON with `Access-Control-Allow-Origin: *` and
@@ -120,6 +123,19 @@ BGFT. `..` and `:/` are rejected.
 
 ---
 
+## Web UI
+
+### `GET /web` (and `GET /` with `Accept: text/html`)
+
+Serves the embedded single-file HTML/CSS/JS dashboard (`text/html; charset=utf-8`).
+Zero external assets are required so it works offline on a local network.
+
+- `GET /` without `Accept: text/html` (for example `curl` or API scripts)
+  continues to return the JSON response from `GET /api/v2/system`.
+- `HEAD /` and `HEAD /web` are also supported.
+
+---
+
 ## v2 API
 
 ### `GET /api/v2/system`
@@ -129,7 +145,7 @@ BGFT. `..` and `:/` are rejected.
   "status": "success",
   "data": {
     "name": "OpenRPI",
-    "version": "0.0.11",
+    "version": "0.0.12",
     "title_id": "ORPI00001",
     "ip": "192.168.1.20",
     "port": 12800,
@@ -140,7 +156,8 @@ BGFT. `..` and `:/` are rejected.
 }
 ```
 
-`GET /` is an alias for this endpoint (handy for a quick server check).
+`GET /` is an alias for this endpoint when `Accept: text/html` is not present
+(handy for a quick server check).
 
 ### `POST /api/v2/install`
 
@@ -172,10 +189,15 @@ or `{ "urls": ["...piece0.pkg", "...piece1.pkg"] }` or
       {
         "id": 1, "bgft_task_id": 42, "state": "running",
         "title": "GAME NAME", "content_id": "UP0001-...",
-        "app_ver": "01.02", "content_type": "PS4GD", "pieces": 3,
+        "app_ver": "01.02", "system_ver": "9.00",
+        "content_type": "PS4GD", "pieces": 3,
         "package_size": 439715840,
         "transferred": 138412032, "length_total": 439715840,
         "percent": 31, "speed_bps": 11258991,
+        "avg_speed_bps": 10485760, "peak_speed_bps": 14680064,
+        "elapsed_sec": 13,
+        "preparing_percent": 100, "local_copy_percent": 0,
+        "piece_length": 439715840, "piece_transferred": 138412032,
         "is_patch": false, "error": 0,
         "rest_sec": 27, "num_index": 0, "num_total": 1
       }
@@ -187,14 +209,35 @@ or `{ "urls": ["...piece0.pkg", "...piece1.pkg"] }` or
 States: `pending`, `preparing`, `registered`, `running`, `paused`,
 `completed`, `already_installed`, `failed`, `stopped`.
 
-Job metadata: `app_ver` is the package version from its PARAM.SFO
-(`APP_VER`, falling back to `VERSION`; empty when absent), `content_type`
-is the pkg type (`PS4GD` game, `PS4AC` additional content, `PS4AL`,
-`PS4DP`), and `pieces` is the number of split pkg files being transferred.
+Job metadata and transfer stats:
+- `app_ver`: package version from `PARAM.SFO` (`APP_VER`, falling back to
+  `VERSION`; empty when absent).
+- `system_ver`: minimum required PS4 firmware from `PARAM.SFO` (`SYSTEM_VER`,
+  e.g. `"9.00"`; empty when absent).
+- `content_type`: package type (`PS4GD` game, `PS4AC` additional content,
+  `PS4AL`, `PS4DP` patch).
+- `pieces`: number of split pkg files in the job.
+- `elapsed_sec`: active transfer time in seconds (pauses while `paused`,
+  freezes on terminal states).
+- `avg_speed_bps` / `peak_speed_bps`: average transfer rate (computed once
+  active elapsed time >= 500 ms) and peak observed `speed_bps`.
+- `preparing_percent` / `local_copy_percent`: BGFT preparation and local
+  install/copy progress percentages (`0..100`).
+- `piece_length` / `piece_transferred`: total size and transferred bytes of
+  the currently active piece.
 
 ### `GET /api/v2/jobs/<id>`
 
 Single job (same shape as the list entries).
+
+### `POST /api/v2/jobs/clear`
+
+Removes all finished jobs (`completed`, `already_installed`, `failed`,
+`stopped`) from the task registry and returns the number of cleared slots:
+
+```json
+{ "status": "success", "data": { "cleared": 2 } }
+```
 
 ### `POST /api/v2/jobs/<id>/pause` | `/resume` | `/stop`
 
